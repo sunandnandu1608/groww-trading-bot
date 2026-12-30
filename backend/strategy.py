@@ -337,7 +337,7 @@ def evaluate_symbol(
                     )
                     if ind_ok:
                         current_invested = avg_entry * qty
-                        base_cap = float(cfg.get("base_order_capital", 25000.0))
+                        base_cap = float(cfg.get("base_order_capital", 0.0))
                         max_cap = float(cfg.get("max_capital_per_stock", 60000.0))
                         remaining_room = max(0.0, max_cap - current_invested)
                         target_cap = base_cap * sizing_mult if cfg.get("use_conviction_sizing", True) else base_cap
@@ -686,7 +686,7 @@ def evaluate_symbol(
                     reason=f"Dip rebound ready, waiting indicator score ({conviction} < {cfg.get('min_conviction_to_buy', 35)}).",
                 )
 
-            base_cap = float(cfg.get("base_order_capital", 25000.0))
+            base_cap = float(cfg.get("base_order_capital", 0.0))
             max_cap = float(cfg.get("max_capital_per_stock", 60000.0))
             target_cap = base_cap * sizing_mult if cfg.get("use_conviction_sizing", True) else base_cap
             alloc_cap = min(target_cap, max_cap, max(available_cash, 0.0))

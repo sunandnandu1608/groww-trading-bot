@@ -70,7 +70,7 @@ DEFAULT_RULES: Dict[str, Any] = {
     "require_indicator_confirm_rebuy": False,# Require indicator support on rebound rebuy
 
     # Smart risk-based sizing (CNC 1x cash, conviction-scaled)
-    "base_order_capital": 25000.0,    # Base allocation per initial dip entry (INR)
+    "base_order_capital": 0.0,        # Base allocation per initial dip entry (INR)
     "max_capital_per_stock": 60000.0, # Hard cap per stock (INR)
     "use_conviction_sizing": True,    # Scale 0.5x–1.5x of base capital by indicator conviction
     "min_conviction_to_buy": 35,      # Skip initial dip buys below this score if enabled
