@@ -3,249 +3,468 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>GrowwPulse — Custom Equity CNC Trading Bot</title>
-  <meta name="description" content="Automated Groww NSE/BSE CNC Equity trading bot with Morning Peak-Trail, Dip-Rebound compounding, same-day move guard, manual approval gate, and SEBI 2026 guardrails." />
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2300d09c'/%3E%3Ctext x='16' y='22' text-anchor='middle' font-family='system-ui,sans-serif' font-size='18' font-weight='800' fill='%23062118'%3EG%3C/text%3E%3C/svg%3E" />
+  <title>GrowwPulse — Portfolio, Live Indices &amp; Smart CNC Trading Bot</title>
+  <meta name="description" content="Easy-to-understand Groww NSE/BSE CNC trading dashboard with live Indian indices, running market prices, separate Owned and Watchlist cards, technical indicators, manual approval gate, and automated strategy rules." />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2300d09c'/%3E%3Ctext x='16' y='22' text-anchor='middle' font-family='system-ui,sans-serif' font-size='18' font-weight='800' fill='%23052018'%3EG%3C/text%3E%3C/svg%3E" />
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
 <div class="app-shell">
 
-  <!-- Top Command Bar -->
+  <!-- ═══ TOP COMMAND BAR ═══ -->
   <header class="topbar">
     <div class="brand">
-      <div class="brand-mark">G</div>
+      <div class="brand-mark" aria-hidden="true">G</div>
       <div>
-        <h1>GrowwPulse Bot</h1>
-        <span class="brand-sub">CNC Peak-Trail &amp; Dip-Rebound • Same-Day + Manual Approval</span>
+        <h1>GrowwPulse</h1>
+        <span class="brand-sub">NSE/BSE Delivery (CNC) • Live Prices &amp; Rule Bot</span>
       </div>
     </div>
 
     <div class="topbar-meta">
-      <span id="clockChip" class="status-chip mono">--:--:-- IST</span>
-      <span id="windowChip" class="status-chip">Window 09:15–10:30</span>
-      <span id="approvalChip" class="status-chip" style="display:none;color:var(--amber);background:var(--amber-soft);border-color:rgba(245,158,11,0.35);">0 Pending Approval</span>
-      <span id="modeChip" class="status-chip live-paper"><span class="dot"></span><span id="modeText">PAPER SIM</span></span>
-      <span id="wsChip" class="status-chip"><span class="dot"></span><span id="wsText">Connecting…</span></span>
+      <span id="clockChip" class="pill mono">--:--:-- IST</span>
+      <span id="windowChip" class="pill">09:00–10:00 Window</span>
+      <span id="approvalChip" class="pill pill-amber" style="display:none;">0 Pending Approval</span>
+      <span id="modeChip" class="pill pill-emerald"><span class="dot"></span><span id="modeText">PAPER SIM</span></span>
+      <span id="wsChip" class="pill"><span class="dot"></span><span id="wsText">Connecting…</span></span>
     </div>
 
     <div class="topbar-actions">
-      <button id="btnAutoTick" class="btn btn-sm" title="Pause or resume simulated market ticks">⏸ Pause Ticks</button>
-      <button id="btnPauseBot" class="btn btn-sm btn-amber" title="Pause or resume automated order triggers">Pause Bot</button>
-      <button id="btnKillSwitch" class="btn btn-sm btn-danger" title="Immediately halt all automated orders">Kill Switch</button>
-      <button id="btnTheme" class="btn btn-sm" title="Switch dark/light theme">☀ Light</button>
+      <button id="btnAutoTick" class="btn btn-sm" title="Pause or resume simulated running prices">⏸ Pause Prices</button>
+      <button id="btnPauseBot" class="btn btn-sm btn-amber" title="Pause or resume bot trigger monitoring">Pause Bot</button>
+      <button id="btnKillSwitch" class="btn btn-sm btn-danger" title="Immediately stop all automated order proposals">Kill Switch</button>
+      <button id="btnTheme" class="btn btn-sm" title="Switch light or dark theme">☀ Light</button>
     </div>
   </header>
 
-  <!-- Pending Manual Approvals Queue (ALWAYS visible when an order awaits approval) -->
-  <div id="approvalBannerWrap" class="rule-bar-wrap" style="display:none;">
+  <!-- ═══ LIVE INDIAN INDICES BAR (Always Visible) ═══ -->
+  <section class="indices-bar-wrap" aria-label="Live Indian Market Indices">
+    <div class="indices-bar-head">
+      <span class="section-eyebrow">Market Indices</span>
+      <span id="indicesModeNote" class="indices-note">Simulated live ticks • Connect Groww API for exchange feed</span>
+    </div>
+    <div id="indicesStrip" class="indices-strip"></div>
+  </section>
+
+  <!-- ═══ PENDING MANUAL APPROVALS QUEUE ═══ -->
+  <div id="approvalBannerWrap" class="shell-wrap" style="display:none;">
     <div class="approval-banner">
       <div class="approval-banner-head">
-        <strong id="approvalBannerTitle">Pending Trade Approvals</strong>
-        <span style="font-size:11.5px;color:var(--text-muted);">No buy or sell order executes until you click Approve.</span>
+        <div>
+          <strong id="approvalBannerTitle">Pending Trade Approvals</strong>
+          <span class="approval-sub">Nothing buys or sells until you explicitly click Approve.</span>
+        </div>
       </div>
       <div id="approvalList" class="approval-list"></div>
     </div>
   </div>
 
-  <!-- Always-Accessible Natural-Language Rule Bar -->
-  <div class="rule-bar-wrap">
-    <div class="rule-bar">
-      <span class="rule-bar-label">Tell Bot a Rule</span>
-      <input
-        id="nlRuleInput"
-        type="text"
-        placeholder='e.g. "Arm at +6%, sell on >2.5% dip from peak, rebuy after +1.5% rebound below sell price"'
-      />
-      <button id="btnPreviewRule" class="btn btn-sm">Preview</button>
-      <button id="btnApplyRule" class="btn btn-sm btn-primary">Apply Rule</button>
-    </div>
-    <div class="rule-chips">
-      <span style="font-size:11px;color:var(--text-dim);">Quick commands:</span>
-      <button class="chip-btn" data-rule="Only same day moves and ask approval before every buy and sell">Same-Day + Approval</button>
-      <button class="chip-btn" data-rule="Arm at +6% and sell when it drops more than 2.5% from peak">Arm +6% / >2.5% trail</button>
-      <button class="chip-btn" data-rule="For RELIANCE set emergency SL -8% and capital ₹35000">RELIANCE SL -8%</button>
-      <button class="chip-btn" data-rule="Morning window 09:15 to 10:45">Window 09:15–10:45</button>
-      <button class="chip-btn" data-rule="Add WIPRO to watchlist">Add WIPRO</button>
-      <button class="chip-btn" data-rule="Require rebuy discount after charges">Net-Profit Rebuy Guard</button>
-    </div>
-    <div id="rulePreviewBox" class="rule-preview" style="display:none;"></div>
-  </div>
-
-  <!-- Primary Navigation Tabs -->
-  <nav class="nav-tabs" role="tablist">
-    <button class="nav-tab active" data-tab="overview">Overview &amp; Live Board</button>
-    <button class="nav-tab" data-tab="rules">Rule Designer</button>
-    <button class="nav-tab" data-tab="backtest">Backtester</button>
-    <button class="nav-tab" data-tab="ledger">Orders, Cycles &amp; Log</button>
-    <button class="nav-tab" data-tab="groww">Groww API &amp; SEBI Setup</button>
+  <!-- ═══ PRIMARY NAVIGATION ═══ -->
+  <nav class="nav-tabs" role="tablist" aria-label="Main sections">
+    <button class="nav-tab active" data-tab="overview" role="tab" aria-selected="true">Market &amp; Portfolio</button>
+    <button class="nav-tab" data-tab="indicators" role="tab" aria-selected="false">Charts &amp; Indicators</button>
+    <button class="nav-tab" data-tab="rules" role="tab" aria-selected="false">Rules &amp; NL Bot</button>
+    <button class="nav-tab" data-tab="backtest" role="tab" aria-selected="false">Backtester</button>
+    <button class="nav-tab" data-tab="ledger" role="tab" aria-selected="false">Orders &amp; Cycles</button>
+    <button class="nav-tab" data-tab="groww" role="tab" aria-selected="false">Groww &amp; Telegram</button>
   </nav>
 
   <main class="main-content">
 
-    <!-- ═══════════ TAB 1: OVERVIEW & LIVE BOARD ═══════════ -->
+    <!-- ═══════════════════════════════════════════════════════ -->
+    <!-- TAB 1: MARKET & PORTFOLIO (Easy-to-Understand Home)     -->
+    <!-- ═══════════════════════════════════════════════════════ -->
     <section id="tab-overview" class="tab-panel active">
 
-      <div class="kpi-grid">
-        <div class="kpi-card">
-          <div class="kpi-label">Total Equity (CNC)</div>
-          <div id="kpiEquity" class="kpi-value">₹0.00</div>
-          <div id="kpiCashSub" class="kpi-sub">Cash: ₹0 • Invested: ₹0</div>
+      <!-- Portfolio Hero Summary -->
+      <div class="portfolio-hero">
+        <div class="hero-primary">
+          <div class="hero-label">My Total Portfolio Value (Equity + Cash)</div>
+          <div id="kpiEquity" class="hero-value mono">₹0.00</div>
+          <div class="hero-delta-row">
+            <span id="kpiTotalPnlBadge" class="delta-pill pos">₹0.00 (0.00%)</span>
+            <span class="hero-hint">Unrealized + Realized P&amp;L</span>
+          </div>
+          <div class="alloc-wrap">
+            <div class="alloc-bar" id="allocBar"></div>
+            <div class="alloc-legend" id="allocLegend"></div>
+          </div>
         </div>
-        <div class="kpi-card">
-          <div class="kpi-label">Realized P&amp;L</div>
-          <div id="kpiRealized" class="kpi-value">₹0.00</div>
-          <div id="kpiUnrealizedSub" class="kpi-sub">Unrealized: ₹0.00</div>
-        </div>
-        <div class="kpi-card">
-          <div class="kpi-label">Compounding Cycles</div>
-          <div id="kpiCycles" class="kpi-value">0</div>
-          <div id="kpiExtraShares" class="kpi-sub">Extra shares gained: +0</div>
-        </div>
-        <div class="kpi-card">
-          <div class="kpi-label">Locked Re-buy Pool</div>
-          <div id="kpiPool" class="kpi-value info">₹0.00</div>
-          <div class="kpi-sub">Exact sell proceeds awaiting rebound</div>
-        </div>
-        <div class="kpi-card">
-          <div class="kpi-label">Daily Guardrail</div>
-          <div id="kpiOrders" class="kpi-value">0 / 40</div>
-          <div id="kpiRuleSummary" class="kpi-sub">Same-day • Approval ON</div>
+
+        <div class="hero-stats-grid">
+          <div class="stat-box">
+            <span class="stat-label">Invested Value</span>
+            <span id="kpiInvested" class="stat-val mono">₹0.00</span>
+            <span id="kpiOwnedCountSub" class="stat-sub">0 owned stocks</span>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">Available Cash</span>
+            <span id="kpiCash" class="stat-val mono">₹0.00</span>
+            <span id="kpiStartingCashSub" class="stat-sub">Start ₹5,00,000</span>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">Unrealized P&amp;L</span>
+            <span id="kpiUnrealized" class="stat-val mono">₹0.00</span>
+            <span id="kpiUnrealizedPct" class="stat-sub">0.00% on holdings</span>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">Realized P&amp;L</span>
+            <span id="kpiRealized" class="stat-val mono">₹0.00</span>
+            <span id="kpiCyclesSub" class="stat-sub">0 cycles • +0 extra sh</span>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">Re-buy Cash Pool</span>
+            <span id="kpiPool" class="stat-val mono info">₹0.00</span>
+            <span class="stat-sub">Proceeds waiting rebound</span>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">Safety Guardrails</span>
+            <span id="kpiOrders" class="stat-val mono">0 / 40</span>
+            <span id="kpiRuleSummary" class="stat-sub">Same-day • Approval ON</span>
+          </div>
         </div>
       </div>
 
-      <!-- Interactive State-Machine Pipeline Filter -->
-      <div class="pipeline-bar">
-        <button class="pipe-node" data-state-filter="IDLE_CASH">
-          <div class="pipe-head"><span class="pipe-title">1. Idle Cash</span><span id="cntIDLE_CASH" class="pipe-count">0</span></div>
-          <div class="pipe-desc">Wait -4% dip arm</div>
-        </button>
-        <button class="pipe-node" data-state-filter="DIP_TRAILING">
-          <div class="pipe-head"><span class="pipe-title">2. Dip Trail</span><span id="cntDIP_TRAILING" class="pipe-count info">0</span></div>
-          <div class="pipe-desc">Buy &gt;+2% (09–10 AM)</div>
-        </button>
+      <!-- Running Market Prices Ribbon (Click any stock to jump to its chart) -->
+      <div class="ticker-bar">
+        <div class="ticker-label">Live Stocks</div>
+        <div id="liveTickerStrip" class="ticker-strip"></div>
+      </div>
+
+      <!-- Plain-English Active Rules Strip -->
+      <div id="rulesGlanceStrip" class="rules-glance"></div>
+
+      <!-- Pipeline Filter + Search + Actions Bar -->
+      <div class="toolbar-row">
+        <div class="search-box">
+          <input id="stockSearch" type="text" placeholder="Filter owned, watchlist, or scanner stocks (e.g. RELIANCE, IT, Bank)…" aria-label="Filter stocks" />
+        </div>
+        <div class="toolbar-actions">
+          <div class="segmented" role="group" aria-label="View style">
+            <button class="seg-btn active" data-view="cards">Cards</button>
+            <button class="seg-btn" data-view="table">Compact Table</button>
+          </div>
+          <button id="btnClearStateFilter" class="btn btn-sm" style="display:none;">Clear Filter</button>
+          <button id="btnStepOnce" class="btn btn-sm" title="Advance 1 live price tick">Step Tick</button>
+          <button id="btnRefreshScanner" class="btn btn-sm">↻ Scan NSE</button>
+          <button id="btnToggleAddModal" class="btn btn-sm btn-primary">+ Add Stock</button>
+        </div>
+      </div>
+
+      <!-- State Filter Chips (Plain English) -->
+      <div class="pipeline-bar" aria-label="Filter by bot stage">
         <button class="pipe-node" data-state-filter="HOLDING">
-          <div class="pipe-head"><span class="pipe-title">3. Holding</span><span id="cntHOLDING" class="pipe-count pos">0</span></div>
-          <div class="pipe-desc">+5% / Open -2% sell</div>
+          <span class="pipe-title">Holding</span>
+          <span id="cntHOLDING" class="pipe-count pos">0</span>
         </button>
         <button class="pipe-node" data-state-filter="UPRUN_TRAILING">
-          <div class="pipe-head"><span class="pipe-title">4. Uprun Trail</span><span id="cntUPRUN_TRAILING" class="pipe-count warn">0</span></div>
-          <div class="pipe-desc">Sell &gt;2% dip OR &lt;+5%</div>
+          <span class="pipe-title">Trailing High (+5%)</span>
+          <span id="cntUPRUN_TRAILING" class="pipe-count warn">0</span>
         </button>
         <button class="pipe-node" data-state-filter="DOWNRUN_WAITING">
-          <div class="pipe-head"><span class="pipe-title">5. Downrun Wait</span><span id="cntDOWNRUN_WAITING" class="pipe-count info">0</span></div>
-          <div class="pipe-desc">Rebuy &gt;+2% OR -₹5</div>
+          <span class="pipe-title">Waiting to Re-buy</span>
+          <span id="cntDOWNRUN_WAITING" class="pipe-count info">0</span>
+        </button>
+        <button class="pipe-node" data-state-filter="DIP_TRAILING">
+          <span class="pipe-title">Dip Armed (-4%)</span>
+          <span id="cntDIP_TRAILING" class="pipe-count info">0</span>
+        </button>
+        <button class="pipe-node" data-state-filter="IDLE_CASH">
+          <span class="pipe-title">Watching Dip</span>
+          <span id="cntIDLE_CASH" class="pipe-count">0</span>
         </button>
         <button class="pipe-node" data-state-filter="STOPPED_COOLDOWN">
-          <div class="pipe-head"><span class="pipe-title">6. SL Cooldown</span><span id="cntSTOPPED_COOLDOWN" class="pipe-count neg">0</span></div>
-          <div class="pipe-desc">Emergency SL review</div>
+          <span class="pipe-title">SL Review</span>
+          <span id="cntSTOPPED_COOLDOWN" class="pipe-count neg">0</span>
         </button>
       </div>
 
-      <div class="overview-grid">
-        <!-- Left: Live Stock Table -->
-        <div class="panel">
-          <div class="panel-header">
-            <div class="sub-tabs" id="sourceTabs">
-              <button class="sub-tab active" data-source="ALL">All Stocks</button>
-              <button class="sub-tab" data-source="PORTFOLIO">Portfolio</button>
-              <button class="sub-tab" data-source="WATCHLIST">Watchlist</button>
-              <button class="sub-tab" data-source="SCANNER">Dynamic Scanner</button>
-            </div>
-            <div style="display:flex;gap:6px;flex-wrap:wrap;">
-              <button id="btnClearStateFilter" class="btn btn-sm" style="display:none;">Show All States</button>
-              <button id="btnRefreshScanner" class="btn btn-sm">↻ Scan NSE</button>
-              <button id="btnStepOnce" class="btn btn-sm" title="Advance 1 tick manually">Step Tick</button>
-              <button id="btnToggleAddModal" class="btn btn-sm btn-primary">+ Add Stock</button>
-            </div>
+      <!-- Inline Add Stock Form -->
+      <div id="addStockBar" class="add-stock-drawer" style="display:none;">
+        <div class="add-stock-head">
+          <strong>Add a Stock to Portfolio (Owned) or Watchlist</strong>
+          <button id="btnCloseAddStock" class="btn btn-sm">Close</button>
+        </div>
+        <div class="form-grid" style="grid-template-columns:repeat(auto-fit,minmax(140px,1fr));align-items:end;">
+          <div class="field"><label>NSE Symbol</label><input id="addSym" placeholder="WIPRO" /></div>
+          <div class="field">
+            <label>Add To</label>
+            <select id="addSource">
+              <option value="WATCHLIST">Watchlist</option>
+              <option value="PORTFOLIO">My Portfolio (Owned)</option>
+            </select>
           </div>
+          <div class="field"><label>Sector</label><input id="addSector" placeholder="IT / Bank / Auto" value="Equity" /></div>
+          <div class="field"><label>Current Price (₹)</label><input id="addPrice" type="number" step="0.05" value="560" /></div>
+          <div class="field"><label>Shares Owned</label><input id="addQty" type="number" value="0" /></div>
+          <div class="field"><label>Bought Price (₹)</label><input id="addEntry" type="number" step="0.05" placeholder="Avg buy price" /></div>
+          <div class="field"><label>Bought Date</label><input id="addBoughtDate" type="date" /></div>
+          <button id="btnSubmitAddStock" class="btn btn-primary btn-sm" style="height:36px;">Save Stock</button>
+        </div>
+      </div>
 
-          <!-- Inline Add Stock Form -->
-          <div id="addStockBar" style="display:none;padding:12px 16px;border-bottom:1px solid var(--border);background:var(--bg-elev);">
-            <div class="form-grid" style="grid-template-columns:repeat(auto-fit,minmax(130px,1fr));align-items:end;">
-              <div class="field"><label>Symbol</label><input id="addSym" placeholder="WIPRO" /></div>
-              <div class="field">
-                <label>List</label>
-                <select id="addSource">
-                  <option value="WATCHLIST">Watchlist</option>
-                  <option value="PORTFOLIO">Portfolio (Held)</option>
-                </select>
-              </div>
-              <div class="field"><label>LTP / Anchor (₹)</label><input id="addPrice" type="number" step="0.05" value="560" /></div>
-              <div class="field"><label>Qty (if held)</label><input id="addQty" type="number" value="0" /></div>
-              <div class="field"><label>Bought Price (₹)</label><input id="addEntry" type="number" step="0.05" placeholder="Avg entry" /></div>
-              <div class="field"><label>Bought Date</label><input id="addBoughtDate" type="date" /></div>
-              <button id="btnSubmitAddStock" class="btn btn-primary btn-sm" style="height:34px;">Save Stock</button>
-            </div>
+      <!-- ── SECTION 1: MY OWNED STOCKS (PORTFOLIO) ── -->
+      <section class="stock-section" id="ownedSection">
+        <div class="section-header">
+          <div>
+            <h2>My Owned Stocks <span id="ownedCountBadge" class="count-pill">0</span></h2>
+            <p class="section-sub">Every share you own — clearly showing live price, day change, return from <strong>your bought price</strong>, price ladder, and exact next bot action.</p>
           </div>
+          <div id="ownedSectionSummary" class="section-summary mono"></div>
+        </div>
+        <div id="ownedCardsGrid" class="stock-cards-grid"></div>
+        <div id="ownedTableWrap" class="panel table-wrap" style="display:none;">
+          <table>
+            <thead>
+              <tr>
+                <th>Owned Stock</th>
+                <th>Bot Status</th>
+                <th>Live Price</th>
+                <th>Day Change</th>
+                <th>Since Bought</th>
+                <th>Qty &amp; Avg Buy</th>
+                <th>Next Trigger</th>
+                <th>Indicators</th>
+                <th>Unrealized P&amp;L</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody id="ownedTbody"></tbody>
+          </table>
+        </div>
+      </section>
 
-          <div class="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>Stock</th>
-                  <th>State</th>
-                  <th>LTP / vs Bought</th>
-                  <th>Bought / Qty</th>
-                  <th>Active Trigger</th>
-                  <th>Conviction</th>
-                  <th>P&amp;L</th>
-                </tr>
-              </thead>
-              <tbody id="stocksTbody"></tbody>
-            </table>
+      <!-- ── SECTION 2: MY WATCHLIST STOCKS ── -->
+      <section class="stock-section" id="watchlistSection">
+        <div class="section-header">
+          <div>
+            <h2>My Watchlist <span id="watchCountBadge" class="count-pill count-sky">0</span></h2>
+            <p class="section-sub">Stocks you are tracking for a fresh entry — waits for <strong>-4% dip arm</strong> then <strong>&gt;+2% uprally</strong> between <strong>09:00–10:00 AM IST</strong>.</p>
+          </div>
+          <button id="btnQuickAddWatch" class="btn btn-sm">+ Add Watchlist Stock</button>
+        </div>
+        <div id="watchCardsGrid" class="stock-cards-grid"></div>
+        <div id="watchTableWrap" class="panel table-wrap" style="display:none;">
+          <table>
+            <thead>
+              <tr>
+                <th>Watchlist Stock</th>
+                <th>Bot Status</th>
+                <th>Live Price</th>
+                <th>Day Change</th>
+                <th>vs Anchor Price</th>
+                <th>-4% Dip Trigger</th>
+                <th>&gt;+2% Buy Trigger</th>
+                <th>Indicators</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody id="watchTbody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- ── SECTION 3: DYNAMIC NSE SCANNER ── -->
+      <section class="stock-section" id="scannerSection">
+        <div class="section-header">
+          <div>
+            <h2>Dynamic NSE Scanner Picks <span id="scanCountBadge" class="count-pill">0</span></h2>
+            <p class="section-sub">Opportunities automatically spotted by morning momentum &amp; volume scan — separate from your personal holdings and watchlist.</p>
+          </div>
+          <button id="btnRefreshScanner2" class="btn btn-sm">↻ Refresh Scanner</button>
+        </div>
+        <div id="scannerCardsGrid" class="scanner-grid"></div>
+      </section>
+
+      <!-- Recent Activity Drawer -->
+      <div class="panel" style="margin-top:18px;">
+        <div class="panel-header">
+          <h2 class="panel-title">Latest Bot Activity</h2>
+          <button class="btn btn-sm" id="btnJumpLedger">View Full Log →</button>
+        </div>
+        <div class="panel-body">
+          <div id="miniEventFeed" class="event-list-grid"></div>
+        </div>
+      </div>
+
+    </section>
+
+    <!-- ═══════════════════════════════════════════════════════ -->
+    <!-- TAB 2: CHARTS & ALL INDICATORS                          -->
+    <!-- ═══════════════════════════════════════════════════════ -->
+    <section id="tab-indicators" class="tab-panel">
+
+      <!-- Grouped Stock Picker Strip -->
+      <div class="panel" style="margin-bottom:14px;">
+        <div class="panel-body picker-wrap">
+          <div class="picker-group">
+            <span class="picker-label">Owned:</span>
+            <div id="pickerOwned" class="picker-chips"></div>
+          </div>
+          <div class="picker-group">
+            <span class="picker-label">Watchlist:</span>
+            <div id="pickerWatch" class="picker-chips"></div>
+          </div>
+          <div class="picker-group">
+            <span class="picker-label">Scanner:</span>
+            <div id="pickerScan" class="picker-chips"></div>
           </div>
         </div>
+      </div>
 
-        <!-- Right: Selected Symbol Inspector + Live Chart + Scenarios -->
+      <!-- Selected Stock Header + Live Price Chart -->
+      <div class="indicator-hero-grid">
         <div class="panel">
           <div class="panel-header">
             <div>
               <h2 id="inspTitle" class="panel-title">Select a stock</h2>
-              <span id="inspSubtitle" style="font-size:11px;color:var(--text-dim);">Live price track &amp; rule thresholds</span>
+              <div id="inspSubtitle" class="insp-sub">Live price, rule thresholds, and technical overlays</div>
             </div>
-            <div style="display:flex;gap:6px;">
+            <div class="insp-actions">
               <button id="btnInspRearm" class="btn btn-sm">Re-arm</button>
               <button id="btnInspSell" class="btn btn-sm btn-danger">Manual Sell</button>
-              <button id="btnInspDelete" class="btn btn-sm" title="Remove stock">✕</button>
+              <button id="btnInspDelete" class="btn btn-sm" title="Remove stock">Remove</button>
             </div>
           </div>
 
           <div class="panel-body">
-            <div id="inspScenarioBanner" class="rule-preview" style="display:none;margin:0 0 10px 0;padding:6px 10px;font-size:11.5px;"></div>
+            <div id="inspScenarioBanner" class="rule-preview" style="display:none;margin:0 0 12px 0;"></div>
 
-            <div class="chart-box">
+            <!-- Live Price Big Banner -->
+            <div id="inspPriceBanner" class="insp-price-banner"></div>
+
+            <!-- Chart Overlay Toggles -->
+            <div class="overlay-toggles">
+              <label class="ov-chip"><input type="checkbox" id="ovLevels" checked /> Rule Levels</label>
+              <label class="ov-chip"><input type="checkbox" id="ovEma9" checked /> EMA 9</label>
+              <label class="ov-chip"><input type="checkbox" id="ovEma21" checked /> EMA 21</label>
+              <label class="ov-chip"><input type="checkbox" id="ovVwap" checked /> VWAP</label>
+              <label class="ov-chip"><input type="checkbox" id="ovBb" /> Bollinger</label>
+              <span id="chartHoverReadout" class="mono chart-hover-hint">Hover chart for exact price</span>
+            </div>
+
+            <div class="chart-box-lg">
               <canvas id="symbolChart"></canvas>
             </div>
 
-            <div id="inspLevels" class="levels-grid"></div>
+            <!-- Plain-English Next Bot Action -->
+            <div id="inspNextAction" class="next-action-box lg"></div>
 
-            <div class="section-label">Combined Signal Alignment (Conviction Sizing)</div>
-            <div id="inspIndicators" class="ind-chips"></div>
-
-            <div class="section-label">Verify Rules Live — Paper Simulator Scenarios</div>
-            <div class="scenario-bar">
-              <button class="btn btn-sm btn-amber" data-scenario="uprun_trail_rebuy">1. +8.8% → Sell → Rebuy</button>
-              <button class="btn btn-sm btn-primary" data-scenario="hover_hold">2. Upper Hover (HOLD)</button>
-              <button class="btn btn-sm btn-sky" data-scenario="dip_rebound_buy">3. Dip -4% → +2.6% BUY</button>
-              <button class="btn btn-sm btn-danger" data-scenario="morning_open_selloff">4. Open -2% Sell → Rebuy</button>
-              <button class="btn btn-sm btn-danger" data-scenario="emergency_sl">5. -11.2% Emergency SL</button>
-              <button class="btn btn-sm" data-scenario="multiday_blocked">6. Multi-Day (BLOCKED)</button>
-            </div>
-
-            <div class="section-label">Recent Bot Decisions</div>
-            <div id="miniEventFeed" class="event-list" style="max-height:175px;"></div>
+            <!-- Key Rule Levels -->
+            <div class="section-label">Active Strategy Price Levels</div>
+            <div id="inspLevels" class="levels-grid-3"></div>
           </div>
+        </div>
+
+        <!-- Right Side: Conviction Score + Scenario Simulator -->
+        <div class="side-stack">
+          <div class="panel">
+            <div class="panel-header">
+              <h2 class="panel-title">Unified Conviction Score</h2>
+              <span id="inspConvBadge" class="badge b-HOLDING">50 / 100</span>
+            </div>
+            <div class="panel-body">
+              <div id="convictionGaugeBox" class="conviction-gauge-box"></div>
+              <div class="section-label">Active Signal Reasons</div>
+              <div id="inspSignalSummary" class="ind-chips"></div>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header">
+              <h2 class="panel-title">Test Every Rule Live (Simulator)</h2>
+            </div>
+            <div class="panel-body">
+              <p class="field-hint" style="margin:0 0 10px;">Run a deterministic price replay on the selected stock to watch each rule fire and request your approval.</p>
+              <div class="scenario-bar">
+                <button class="btn btn-sm btn-amber" data-scenario="uprun_trail_rebuy">1. +8.8% → Sell → Re-buy</button>
+                <button class="btn btn-sm btn-primary" data-scenario="hover_hold">2. Upper Hover (HOLD)</button>
+                <button class="btn btn-sm btn-sky" data-scenario="dip_rebound_buy">3. Dip -4% → +2.6% Buy</button>
+                <button class="btn btn-sm btn-danger" data-scenario="morning_open_selloff">4. Open -2% Sell → Re-buy</button>
+                <button class="btn btn-sm btn-danger" data-scenario="emergency_sl">5. -11.2% Emergency SL</button>
+                <button class="btn btn-sm" data-scenario="multiday_blocked">6. Multi-Day (Blocked)</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Full Technical Indicators Matrix (All 8 Discussed Indicators) -->
+      <div class="panel" style="margin-top:16px;">
+        <div class="panel-header">
+          <div>
+            <h2 class="panel-title">All Technical Indicators — Plain-English Breakdown</h2>
+            <span class="insp-sub">Combining Trend/Momentum (EMA, Supertrend, MACD), Mean Reversion (RSI, Bollinger), Breakout (ORH/ORL), and Volume/VWAP</span>
+          </div>
+        </div>
+        <div class="panel-body">
+          <div id="indicatorsDetailGrid" class="ind-detail-grid"></div>
+        </div>
+      </div>
+
+      <!-- Comparison Table Across Every Owned & Watchlisted Stock -->
+      <div class="panel" style="margin-top:16px;">
+        <div class="panel-header">
+          <h2 class="panel-title">Indicators Comparison — Every Owned &amp; Watchlisted Stock</h2>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Stock</th>
+                <th>Group</th>
+                <th>Live Price</th>
+                <th>Score &amp; Size</th>
+                <th>EMA 9 / 21 / 50</th>
+                <th>Supertrend</th>
+                <th>RSI (14)</th>
+                <th>MACD Hist</th>
+                <th>Bollinger %B</th>
+                <th>VWAP</th>
+                <th>Breakout</th>
+                <th>Volume</th>
+              </tr>
+            </thead>
+            <tbody id="indMatrixTbody"></tbody>
+          </table>
         </div>
       </div>
     </section>
 
-    <!-- ═══════════ TAB 2: RULE DESIGNER ═══════════ -->
+    <!-- ═══════════════════════════════════════════════════════ -->
+    <!-- TAB 3: RULES & NATURAL LANGUAGE BOT                     -->
+    <!-- ═══════════════════════════════════════════════════════ -->
     <section id="tab-rules" class="tab-panel">
-      <div class="overview-grid" style="grid-template-columns:1.3fr 0.7fr;">
+
+      <div class="panel" style="margin-bottom:14px;">
+        <div class="panel-body">
+          <div class="rule-bar">
+            <span class="rule-bar-label">Tell Bot a Rule</span>
+            <input
+              id="nlRuleInput"
+              type="text"
+              placeholder='e.g. "Arm at +6%, sell on >2.5% dip from peak, rebuy after +1.5% rebound below sell price"'
+            />
+            <button id="btnPreviewRule" class="btn btn-sm">Preview</button>
+            <button id="btnApplyRule" class="btn btn-sm btn-primary">Apply Rule</button>
+          </div>
+          <div class="rule-chips">
+            <span style="font-size:11px;color:var(--text-dim);">Quick commands:</span>
+            <button class="chip-btn" data-rule="Only same day moves and ask approval before every buy and sell">Same-Day + Approval</button>
+            <button class="chip-btn" data-rule="Arm at +6% and sell when it drops more than 2.5% from peak">Arm +6% / &gt;2.5% trail</button>
+            <button class="chip-btn" data-rule="For RELIANCE set emergency SL -8% and capital ₹35000">RELIANCE SL -8%</button>
+            <button class="chip-btn" data-rule="Morning window 09:00 to 10:00">Window 09:00–10:00</button>
+            <button class="chip-btn" data-rule="Add WIPRO to watchlist">Add WIPRO</button>
+            <button class="chip-btn" data-rule="Enable charge safe discount">Charge-Safe Re-buy</button>
+          </div>
+          <div id="rulePreviewBox" class="rule-preview" style="display:none;"></div>
+        </div>
+      </div>
+
+      <div class="overview-grid" style="grid-template-columns:1.35fr 0.65fr;">
         <div class="panel">
           <div class="panel-header">
-            <h2 class="panel-title">Global Strategy Rules — Morning Windows, +5% Floor &amp; Approval Gate</h2>
+            <h2 class="panel-title">Strategy Rules &amp; Morning Windows</h2>
             <button id="btnSaveRulesForm" class="btn btn-primary btn-sm">Save All Rules</button>
           </div>
           <div class="panel-body">
@@ -261,7 +480,7 @@
                 <span class="field-hint">Sell if drop from peak &gt; this % OR below +5% floor.</span>
               </div>
               <div class="field">
-                <label>Peak-Trail Rebuy Rally (+%): <span id="lbl_rebound_buy_pct" class="mono info">1.5%</span></label>
+                <label>Peak-Trail Re-buy Rally (+%): <span id="lbl_rebound_buy_pct" class="mono info">1.5%</span></label>
                 <input id="r_rebound_buy_pct" type="number" step="0.1" min="0.2" max="20" />
                 <span class="field-hint">Rule 3: bounce ≥ this % below sold price.</span>
               </div>
@@ -289,14 +508,14 @@
                 <span class="field-hint">Sell owned stock if down ≥ 2% from day's open before 10 AM.</span>
               </div>
               <div class="field">
-                <label>Rule B — Rebuy Resurge (&gt; +%): <span id="lbl_morning_rebuy_rebound_pct" class="mono info">2.0%</span></label>
+                <label>Rule B — Re-buy Resurge (&gt; +%): <span id="lbl_morning_rebuy_rebound_pct" class="mono info">2.0%</span></label>
                 <input id="r_morning_rebuy_rebound_pct" type="number" step="0.1" min="0.2" max="20" />
                 <span class="field-hint">OR Gate 1: rebound &gt; +2% AND still below sold price.</span>
               </div>
               <div class="field">
-                <label>Rule B — Rebuy INR Discount (₹)</label>
+                <label>Rule B — Re-buy INR Discount (₹)</label>
                 <input id="r_morning_rebuy_inr_discount" type="number" step="0.5" min="0.5" max="500" />
-                <span class="field-hint">OR Gate 2: price ≤ sold price − ₹5.00.</span>
+                <span class="field-hint">OR Gate 2: price ≤ sold price − max(₹5, 0.4%).</span>
               </div>
               <div class="field">
                 <label>Rule B — Sell-Off Window (IST)</label>
@@ -304,6 +523,11 @@
                   <input id="r_morning_selloff_window_start" type="text" placeholder="09:00" />
                   <input id="r_morning_selloff_window_end" type="text" placeholder="10:00" />
                 </div>
+              </div>
+              <div class="field">
+                <label>Rule B — Min Discount % (Charge-Safe)</label>
+                <input id="r_morning_rebuy_min_discount_pct" type="number" step="0.05" min="0.1" max="5" />
+                <span class="field-hint">Protects high-priced stocks against CNC charges.</span>
               </div>
               <div class="field">
                 <label>Reference Price (unowned stocks)</label>
@@ -344,10 +568,10 @@
               </div>
             </div>
 
-            <div class="section-label" style="margin-top:18px;">Strategy Safety &amp; Confirmation Toggles</div>
+            <div class="section-label" style="margin-top:18px;">Safety &amp; Confirmation Toggles</div>
             <div class="form-grid" style="grid-template-columns:repeat(auto-fit,minmax(260px,1fr));">
               <div class="toggle-row">
-                <div><strong>Require Manual Approval (Every Order)</strong><div class="field-hint">Always ask your approval before ANY buy or sell executes</div></div>
+                <div><strong>Require Manual Approval (Every Order)</strong><div class="field-hint">Always ask before ANY buy or sell executes</div></div>
                 <input id="r_require_manual_approval" type="checkbox" />
               </div>
               <div class="toggle-row">
@@ -355,11 +579,11 @@
                 <input id="r_enable_morning_open_dip_sell" type="checkbox" />
               </div>
               <div class="toggle-row">
-                <div><strong>Single-Day Move Only (+5% / -4%)</strong><div class="field-hint">Ignore +5% / -4% if reached over &gt;1 day (bought earlier)</div></div>
+                <div><strong>Single-Day Move Only (+5% / -4%)</strong><div class="field-hint">Ignore moves reached over &gt;1 day</div></div>
                 <input id="r_require_same_day_move" type="checkbox" />
               </div>
               <div class="toggle-row">
-                <div><strong>Same-Day Rule on Emergency SL (-10%)</strong><div class="field-hint">Off = protect capital across days; On = SL only same-day</div></div>
+                <div><strong>Same-Day Rule on Emergency SL (-10%)</strong><div class="field-hint">Off = protect capital across days</div></div>
                 <input id="r_apply_same_day_to_emergency_sl" type="checkbox" />
               </div>
               <div class="toggle-row">
@@ -367,25 +591,20 @@
                 <input id="r_allow_dip_add_on_holding" type="checkbox" />
               </div>
               <div class="toggle-row">
-                <div><strong>Sell Immediately Below +5% Floor</strong><div class="field-hint">While trailing, sell at once if price falls strictly &lt; +5%</div></div>
+                <div><strong>Sell Immediately Below +5% Floor</strong><div class="field-hint">While trailing, sell at once if price falls &lt; +5%</div></div>
                 <input id="r_sell_if_below_profit_arm" type="checkbox" />
               </div>
               <div class="toggle-row">
-                <div><strong>Lower-than-Sell Re-buy Gate</strong><div class="field-hint">Rule 3: strictly block rebuy if LTP ≥ sold price</div></div>
+                <div><strong>Lower-than-Sell Re-buy Gate</strong><div class="field-hint">Rule 3: strictly block re-buy if LTP ≥ sold price</div></div>
                 <input id="r_require_lower_than_sell" type="checkbox" />
               </div>
               <div class="toggle-row">
-                <div><strong>Net-Profit Re-buy Cushion</strong><div class="field-hint">Ensure rebuy discount covers round-trip charges</div></div>
-                <input id="r_require_net_profit_rebuy" type="checkbox" />
-              </div>
-              <div class="field">
-                <label>Rule B — Min Discount % (Charge-Safe)</label>
-                <input id="r_morning_rebuy_min_discount_pct" type="number" step="0.05" min="0.1" max="5" />
-                <span class="field-hint">Effective floor: max(₹5, 0.4% of sold price).</span>
+                <div><strong>Charge-Safe Rule B Discount</strong><div class="field-hint">Enforce max(₹5, 0.4% of sold price)</div></div>
+                <input id="r_morning_rebuy_charge_safe" type="checkbox" />
               </div>
               <div class="toggle-row">
-                <div><strong>Charge-Safe Rule B Discount</strong><div class="field-hint">Enforce max(₹5, 0.4% of sold price) to clear CNC charges</div></div>
-                <input id="r_morning_rebuy_charge_safe" type="checkbox" />
+                <div><strong>Net-Profit Re-buy Cushion</strong><div class="field-hint">Ensure re-buy discount covers round-trip charges</div></div>
+                <input id="r_require_net_profit_rebuy" type="checkbox" />
               </div>
               <div class="toggle-row">
                 <div><strong>Conviction-Based Risk Sizing</strong><div class="field-hint">Scale CNC 1x cash 0.5x–1.5x by all signals</div></div>
@@ -396,11 +615,11 @@
                 <input id="r_morning_window_only" type="checkbox" />
               </div>
               <div class="toggle-row">
-                <div><strong>Indicator Confirm on -5% Dip</strong><div class="field-hint">Require conviction ≥ min before dip BUY</div></div>
+                <div><strong>Indicator Confirm on Dip</strong><div class="field-hint">Require conviction ≥ min before dip BUY</div></div>
                 <input id="r_require_indicator_confirm_dip" type="checkbox" />
               </div>
               <div class="toggle-row">
-                <div><strong>Indicator Confirm on Re-buy</strong><div class="field-hint">Require conviction ≥ min before +1.5% rebuy</div></div>
+                <div><strong>Indicator Confirm on Re-buy</strong><div class="field-hint">Require conviction ≥ min before re-buy</div></div>
                 <input id="r_require_indicator_confirm_rebuy" type="checkbox" />
               </div>
               <div class="toggle-row">
@@ -416,9 +635,7 @@
         </div>
 
         <div class="panel">
-          <div class="panel-header">
-            <h2 class="panel-title">Natural-Language Rule History</h2>
-          </div>
+          <div class="panel-header"><h2 class="panel-title">Rule History</h2></div>
           <div class="panel-body">
             <div id="ruleHistoryList" class="event-list" style="max-height:540px;"></div>
           </div>
@@ -426,11 +643,13 @@
       </div>
     </section>
 
-    <!-- ═══════════ TAB 3: BACKTESTER ═══════════ -->
+    <!-- ═══════════════════════════════════════════════════════ -->
+    <!-- TAB 4: BACKTESTER                                       -->
+    <!-- ═══════════════════════════════════════════════════════ -->
     <section id="tab-backtest" class="tab-panel">
       <div class="panel" style="margin-bottom:14px;">
         <div class="panel-header">
-          <h2 class="panel-title">State-Machine Replay Backtester</h2>
+          <h2 class="panel-title">Strategy Replay Backtester</h2>
           <button id="btnRunBacktest" class="btn btn-primary btn-sm">Run Backtest</button>
         </div>
         <div class="panel-body">
@@ -466,7 +685,7 @@
         <div class="kpi-grid" id="btKpis"></div>
         <div class="overview-grid" style="grid-template-columns:1.25fr 0.75fr;">
           <div class="panel">
-            <div class="panel-header"><h2 class="panel-title">Equity Curve vs Price Path</h2></div>
+            <div class="panel-header"><h2 class="panel-title">Equity Curve</h2></div>
             <div class="panel-body"><div style="height:260px;"><canvas id="btChart"></canvas></div></div>
           </div>
           <div class="panel">
@@ -482,16 +701,18 @@
       </div>
     </section>
 
-    <!-- ═══════════ TAB 4: ORDERS, CYCLES & LOG ═══════════ -->
+    <!-- ═══════════════════════════════════════════════════════ -->
+    <!-- TAB 5: ORDERS, CYCLES & AUDIT LOG                       -->
+    <!-- ═══════════════════════════════════════════════════════ -->
     <section id="tab-ledger" class="tab-panel">
       <div class="panel" style="margin-bottom:14px;">
         <div class="panel-header">
-          <h2 class="panel-title">Compounding Cycles (Proceeds Recycled → Extra Shares)</h2>
+          <h2 class="panel-title">Compounding Cycles (Sell Proceeds → Max Shares Re-bought)</h2>
         </div>
         <div class="table-wrap">
           <table>
             <thead>
-              <tr><th>Symbol</th><th>Status</th><th>Entry</th><th>Peak</th><th>Sold @ / Qty</th><th>Net Proceeds Pool</th><th>Trough</th><th>Rebuy @ / Qty</th><th>Extra Shares</th><th>Cycle P&amp;L</th></tr>
+              <tr><th>Symbol</th><th>Status</th><th>Entry</th><th>Peak</th><th>Sold @ / Qty</th><th>Net Proceeds Pool</th><th>Trough</th><th>Re-buy @ / Qty</th><th>Extra Shares</th><th>Cycle P&amp;L</th></tr>
             </thead>
             <tbody id="cyclesTbody"></tbody>
           </table>
@@ -515,7 +736,9 @@
       </div>
     </section>
 
-    <!-- ═══════════ TAB 5: GROWW API & SEBI SETUP ═══════════ -->
+    <!-- ═══════════════════════════════════════════════════════ -->
+    <!-- TAB 6: GROWW API & TELEGRAM SETUP                       -->
+    <!-- ═══════════════════════════════════════════════════════ -->
     <section id="tab-groww" class="tab-panel">
       <div class="overview-grid" style="grid-template-columns:1fr 1fr;">
         <div class="panel">
@@ -569,12 +792,12 @@ MAX_ORDERS_PER_SECOND=8
 TELEGRAM_APPROVALS_ENABLED=true
 TELEGRAM_BOT_TOKEN=
 TELEGRAM_CHAT_ID=</div>
-            <div class="section-label">Key Groww &amp; SEBI 2026 Limits Enforced by This Bot</div>
+            <div class="section-label">Groww &amp; SEBI 2026 Safety Guardrails</div>
             <ul style="margin:6px 0 0;padding-left:18px;color:var(--text-muted);font-size:12.5px;line-height:1.7;">
-              <li>Orders capped at <strong>8/sec</strong> (below SEBI 10/sec algo registration threshold) &amp; 250/min.</li>
-              <li>All live orders sent as <strong>CNC LIMIT with price protection buffer</strong> (no naked market orders).</li>
-              <li>Daily access tokens expire at <strong>06:00 AM IST</strong> — refresh daily via TOTP or Groww console.</li>
-              <li>Telegram approvals strictly verify your numeric <code>TELEGRAM_CHAT_ID</code> before executing.</li>
+              <li>Orders capped at <strong>8/sec</strong> (below SEBI 10/sec threshold) &amp; 250/min.</li>
+              <li>All live orders sent as <strong>CNC LIMIT with price protection buffer</strong>.</li>
+              <li>Daily access tokens expire at <strong>06:00 AM IST</strong> — refresh daily via TOTP.</li>
+              <li>Telegram approvals strictly verify your numeric <code>TELEGRAM_CHAT_ID</code>.</li>
             </ul>
           </div>
         </div>
@@ -584,7 +807,7 @@ TELEGRAM_CHAT_ID=</div>
   </main>
 </div>
 
-<div id="toast" class="toast"></div>
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
 <script src="/static/app.js"></script>
 </body>
 </html>

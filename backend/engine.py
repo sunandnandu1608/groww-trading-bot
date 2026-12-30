@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import random
 import time
 from typing import Any, Callable, Dict, List, Optional, Set
 
@@ -12,6 +13,19 @@ from backend.rule_parser import parse_natural_rule
 from backend.scanner import scan_candidates
 from backend.strategy import charge_safe_rebuy_discount, effective_rules, evaluate_symbol
 from backend.telegram_notifier import TelegramApprovalNotifier
+
+
+_DEFAULT_INDICES: List[Dict[str, Any]] = [
+    {"symbol": "NIFTY 50", "exchange": "NSE", "prev_close": 24180.50, "value": 24295.35, "vol": 0.00075},
+    {"symbol": "SENSEX", "exchange": "BSE", "prev_close": 79840.20, "value": 80212.80, "vol": 0.00072},
+    {"symbol": "NIFTY BANK", "exchange": "NSE", "prev_close": 52110.40, "value": 52348.75, "vol": 0.00095},
+    {"symbol": "NIFTY IT", "exchange": "NSE", "prev_close": 43620.15, "value": 43498.60, "vol": 0.0011},
+    {"symbol": "MIDCAP 100", "exchange": "NSE", "prev_close": 57420.80, "value": 57690.15, "vol": 0.00115},
+    {"symbol": "NIFTY NEXT 50", "exchange": "NSE", "prev_close": 69850.00, "value": 70112.40, "vol": 0.0010},
+    {"symbol": "NIFTY FMCG", "exchange": "NSE", "prev_close": 56940.30, "value": 57085.20, "vol": 0.00065},
+    {"symbol": "NIFTY PHARMA", "exchange": "NSE", "prev_close": 22915.70, "value": 23064.10, "vol": 0.0009},
+    {"symbol": "INDIA VIX", "exchange": "NSE", "prev_close": 14.28, "value": 13.94, "vol": 0.0045},
+]
 
 
 class TradingEngine:
@@ -31,11 +45,75 @@ class TradingEngine:
         self._latest_indicators: Dict[str, Dict[str, Any]] = {}
         self._rejected_until: Dict[str, float] = {}
         self._lock = asyncio.Lock()
+        self._idx_rng = random.Random(101)
+        self._indices: List[Dict[str, Any]] = self._init_indices()
 
         # Pre-seed indicator snapshots so initial dashboard paint is instant
         for sym in self.db.list_symbols():
             bars = self.paper.get_candles(sym["symbol"], sym["ltp"], sym["prev_close"])
             self._latest_indicators[sym["symbol"]] = analyze_indicators(bars)
+
+    def _init_indices(self) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        for item in _DEFAULT_INDICES:
+            pc = float(item["prev_close"])
+            cur = float(item["value"])
+            vol = float(item["vol"])
+            spark: List[float] = []
+            p = pc
+            for i in range(19):
+                drift = (cur - p) / max(20 - i, 2) * 0.45
+                p = max(1.0, p + drift + p * self._idx_rng.gauss(0.0, vol * 1.4))
+                spark.append(round(p, 2))
+            spark.append(round(cur, 2))
+            out.append({
+                "symbol": item["symbol"],
+                "exchange": item["exchange"],
+                "prev_close": pc,
+                "value": cur,
+                "open": spark[0],
+                "high": max(spark),
+                "low": min(spark),
+                "vol": vol,
+                "spark": spark,
+            })
+        return out
+
+    def _tick_indices(self) -> None:
+        for idx in self._indices:
+            delta = idx["value"] * self._idx_rng.gauss(0.0, idx["vol"])
+            nxt = max(1.0, round(idx["value"] + delta, 2))
+            # Keep gentle realism around prev_close in paper simulation
+            max_drift = idx["prev_close"] * (0.18 if idx["symbol"] == "INDIA VIX" else 0.032)
+            if abs(nxt - idx["prev_close"]) > max_drift:
+                nxt = round(idx["value"] - delta * 0.8, 2)
+            idx["value"] = nxt
+            idx["high"] = max(idx["high"], nxt)
+            idx["low"] = min(idx["low"], nxt)
+            idx["spark"].append(nxt)
+            if len(idx["spark"]) > 24:
+                idx["spark"] = idx["spark"][-24:]
+
+    def _serialize_indices(self, mode: str) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        data_mode = "LIVE" if (mode == "LIVE" and self.groww.status()["connected"]) else "SIM"
+        for idx in self._indices:
+            chg = round(idx["value"] - idx["prev_close"], 2)
+            chg_pct = round((chg / idx["prev_close"]) * 100.0, 2) if idx["prev_close"] else 0.0
+            out.append({
+                "symbol": idx["symbol"],
+                "exchange": idx["exchange"],
+                "value": round(idx["value"], 2),
+                "prev_close": round(idx["prev_close"], 2),
+                "open": round(idx["open"], 2),
+                "high": round(idx["high"], 2),
+                "low": round(idx["low"], 2),
+                "change": chg,
+                "change_pct": chg_pct,
+                "spark": list(idx["spark"]),
+                "data_mode": data_mode,
+            })
+        return out
 
     def subscribe(self, callback: Callable[[Dict[str, Any]], Any]) -> None:
         self._subscribers.add(callback)
@@ -118,7 +196,9 @@ class TradingEngine:
             ref_price = float(sym.get("anchor_buy_price") or sym.get("last_buy_price") or sym["prev_close"])
             dip_ref_label = "anchor"
 
+        day_change = round(ltp - float(sym["prev_close"]), 2) if sym["prev_close"] else 0.0
         day_change_pct = round(((ltp - sym["prev_close"]) / sym["prev_close"]) * 100.0, 2) if sym["prev_close"] else 0.0
+        entry_pnl_diff = round(ltp - float(avg_entry), 2) if avg_entry and qty > 0 else 0.0
         dip_from_ref_pct = round(((ref_price - ltp) / ref_price) * 100.0, 2) if ref_price else 0.0
         entry_pnl_pct = round(((ltp - avg_entry) / avg_entry) * 100.0, 2) if avg_entry and qty > 0 else 0.0
         unrealized_pnl = round((ltp - avg_entry) * qty, 2) if avg_entry and qty > 0 else 0.0
@@ -193,8 +273,13 @@ class TradingEngine:
             "effective_rules": cfg,
             "reference_price": ref_price,
             "dip_ref_label": dip_ref_label,
+            "day_change": day_change,
             "day_change_pct": day_change_pct,
+            "open_change": round(ltp - morning_open, 2) if morning_open > 0 else 0.0,
+            "open_change_pct": round(((ltp - morning_open) / morning_open) * 100.0, 2) if morning_open > 0 else 0.0,
+            "dip_from_ref_diff": round(ltp - ref_price, 2) if ref_price else 0.0,
             "dip_from_ref_pct": dip_from_ref_pct,
+            "entry_pnl_diff": entry_pnl_diff,
             "entry_pnl_pct": entry_pnl_pct,
             "unrealized_pnl": unrealized_pnl,
             "drop_from_peak_pct": drop_from_peak_pct,
@@ -266,6 +351,7 @@ class TradingEngine:
             "bypass_morning_window_in_paper": self.bypass_morning_window_in_paper,
             "daily_orders_count": int(self.db.get_setting("daily_orders_count", 0)),
             "daily_realized_pnl": float(self.db.get_setting("daily_realized_pnl", 0.0)),
+            "indices": self._serialize_indices(mode),
             "portfolio": {
                 "cash_available": round(cash, 2),
                 "starting_cash": round(starting_cash, 2),
@@ -415,6 +501,7 @@ class TradingEngine:
     async def step_all_symbols(self) -> Dict[str, Any]:
         async with self._lock:
             self.db.reset_daily_counters_if_needed()
+            self._tick_indices()
             rules = self.db.get_rules()
             mode = self.db.get_setting("mode", "PAPER")
             paused = bool(self.db.get_setting("paused", False))
