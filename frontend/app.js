@@ -68,8 +68,8 @@
       HOLDING: "Holding",
       UPRUN_TRAILING: "Trailing High (+5%)",
       DOWNRUN_WAITING: "Waiting Re-buy",
-      DIP_TRAILING: "Dip Armed (-4%)",
-      IDLE_CASH: "Watching Dip",
+      DIP_TRAILING: "Watchlist",
+      IDLE_CASH: "Watchlist (updates)",
       STOPPED_COOLDOWN: "SL Review",
     };
     return map[state] || state;
@@ -80,11 +80,8 @@
     const lv = s.levels || {};
     const armPct = cfg.profit_arm_pct ?? 5;
     const dropPct = cfg.trail_exit_drop_pct ?? 2;
-    const dipArmPct = cfg.dip_arm_pct ?? 4;
-    const dipRebPct = cfg.dip_rebound_buy_pct ?? 2;
-    const openDipPct = cfg.morning_open_dip_sell_pct ?? 2;
-    const winA = `${cfg.dip_window_start || "09:00"}–${cfg.dip_window_end || "10:00"}`;
-
+    const fallPct = cfg.fall_sell_from_open_pct ?? 2;
+    if (s.paused) return `<strong>Paused:</strong> frozen, non-signalling. Enable to resume rule tracking.`;
     if (s.has_pending_approval) {
       return `<strong>Action Waiting For You:</strong> Review the amber approval banner above to Approve or Reject this order.`;
     }
@@ -99,32 +96,20 @@
       return `<strong>Trailing Peak ${fmtINR(s.peak_price)}:</strong> Holding while strong. Will ask to <strong>SELL 100%</strong> if price drops below <strong>${fmtINR(eff)}</strong>${floorText}.`;
     }
     if (s.state === "DOWNRUN_WAITING") {
-      const isSelloff = s.rebuy_mode === "MORNING_SELLOFF";
+      const isFall = s.rebuy_mode === "FALL_SELLOFF" || s.rebuy_mode === "MORNING_SELLOFF";
       const pool = fmtINR(s.proceeds_capital || 0, 0);
-      if (isSelloff && lv.morning_rebuy_inr_price) {
-        return `<strong>Sold @ ${fmtINR(s.sold_price)}:</strong> Holding <strong>${pool}</strong> cash. Will ask to re-buy max shares at <strong>${fmtINR(lv.rebuy_trigger_price)}</strong> (&gt;+${cfg.morning_rebuy_rebound_pct ?? 2}% bounce) <strong>OR</strong> ≤ <strong>${fmtINR(lv.morning_rebuy_inr_price)}</strong>.`;
+      if (isFall) {
+        return `<strong>Sold @ ${fmtINR(s.sold_price)}:</strong> Holding <strong>${pool}</strong> proceeds. Buy back max shares at <strong>${fmtINR(lv.rebuy_trigger_price)}</strong> (+${cfg.fall_rebuy_rebound_pct ?? 1}% from trough or sold price; carries to next day; auto 09:15-10:00, approval after).`;
       }
       return `<strong>Sold @ ${fmtINR(s.sold_price)}:</strong> Holding <strong>${pool}</strong> cash. Will ask to re-buy max shares after bounce to <strong>${fmtINR(lv.rebuy_trigger_price)}</strong> (strictly below ${fmtINR(s.sold_price)}).`;
     }
-    if (s.state === "DIP_TRAILING") {
-      return `<strong>Dip Armed!</strong> Trough ${fmtINR(s.dip_trough_price ?? s.ltp)}. Waiting for uprally above <strong>${fmtINR(lv.dip_rebound_trigger_price)}</strong> (&gt;+${dipRebPct}%) between <strong>${winA} IST</strong> to ask to BUY.`;
-    }
     if (s.state === "HOLDING" && s.quantity > 0) {
-      if (cfg.require_same_day_move && !s.is_same_day) {
-        const extra = cfg.enable_morning_open_dip_sell && lv.open_dip_sell_price
-          ? ` Morning open -${openDipPct}% sell (${fmtINR(lv.open_dip_sell_price)}) still active before 10 AM.`
-          : "";
-        return `<strong>Multi-Day Hold (${s.days_since_buy}d old):</strong> +${armPct}% / -${dipArmPct}% bought-price rules are blocked (same-day only).${extra}`;
-      }
-      const openInfo = cfg.enable_morning_open_dip_sell && lv.open_dip_sell_price
-        ? ` | Open -${openDipPct}% sell: <strong>${fmtINR(lv.open_dip_sell_price)}</strong> (09–10 AM)`
+      const openInfo = cfg.enable_fall_sell_buyback && lv.fall_sell_price
+        ? ` | Fall sell -${fallPct}% vs open: <strong>${fmtINR(lv.fall_sell_price)}</strong> (auto 09:15-10:00, approval after)`
         : "";
-      return `<strong>Watching Today's Move:</strong> Arms Peak-Trail at <strong>${fmtINR(lv.arm_price)}</strong> (+${armPct}% vs buy)${openInfo}.`;
+      return `<strong>Watching Today's Move:</strong> Peak-Trail arms at +${armPct}% day change vs prev close/open${openInfo}.`;
     }
-    // IDLE_CASH (Watchlist / Scanner)
-    const dist = lv.dip_buy_price ? s.ltp - lv.dip_buy_price : 0;
-    const distTxt = dist > 0 ? `${fmtINR(dist)} away` : "dip level reached!";
-    return `<strong>Watching for Dip:</strong> Arms when price drops to <strong>${fmtINR(lv.dip_buy_price)}</strong> (-${dipArmPct}% vs ${s.dip_ref_label || "anchor"}, ${distTxt}), then waits for &gt;+${dipRebPct}% bounce in <strong>${winA} IST</strong>.`;
+    return `<strong>Watchlist update only:</strong> ${s.watchlist_alert || "no trading on watchlist/scanner stocks"}.`;
   }
 
   function makeSparkSVG(points, isUp, w = 84, h = 28) {
@@ -213,20 +198,20 @@
   function buildWatchMeter(s) {
     const lv = s.levels || {};
     const ref = Number(s.reference_price || s.prev_close || s.ltp);
-    const arm = Number(lv.dip_buy_price || ref * 0.96);
+    const arm = Number(lv.fall_sell_price || ref * 0.96);
     const ltp = Number(s.ltp);
-    const lo = Math.min(arm, ltp, Number(s.dip_trough_price || arm)) * 0.992;
+    const lo = Math.min(arm, ltp, Number(s.trough_price || arm)) * 0.992;
     const hi = Math.max(ref, ltp) * 1.006;
     const pct = (p) => Math.max(2, Math.min(98, ((p - lo) / Math.max(hi - lo, 0.01)) * 100));
     const isArmed = s.state === "DIP_TRAILING";
     return `<div class="price-meter">
       <div class="pm-labels">
-        <span class="info">${isArmed ? `Trough ${fmtINR(s.dip_trough_price, 0)}` : `-${s.effective_rules.dip_arm_pct ?? 4}% Arm ${fmtINR(arm, 0)}`}</span>
-        <span>${isArmed ? `Buy > ${fmtINR(lv.dip_rebound_trigger_price, 0)}` : `Anchor ${fmtINR(ref, 0)}`}</span>
+        <span class="info">${isArmed ? `Trough ${fmtINR(s.trough_price, 0)}` : `Fall sell ${fmtINR(lv.fall_sell_price, 0)}`}</span>
+        <span>${isArmed ? `Watchlist update only` : `Anchor ${fmtINR(ref, 0)}`}</span>
       </div>
       <div class="pm-track">
         <div class="pm-marker" style="left:${pct(arm)}%;background:var(--sky);"></div>
-        ${isArmed && lv.dip_rebound_trigger_price ? `<div class="pm-marker" style="left:${pct(lv.dip_rebound_trigger_price)}%;background:var(--emerald);"></div>` : ""}
+        ${isArmed && lv.rebuy_trigger_price ? `<div class="pm-marker" style="left:${pct(lv.rebuy_trigger_price)}%;background:var(--emerald);"></div>` : ""}
         <div class="pm-dot" style="left:${pct(ltp)}%;background:${isArmed ? "var(--sky)" : "var(--amber)"};"></div>
       </div>
     </div>`;
@@ -305,8 +290,8 @@
     $("clockChip").textContent = snapshot.timestamp_ist;
     const winEl = $("windowChip");
     winEl.textContent = snapshot.in_morning_window
-      ? `Morning Window OPEN (${r.dip_window_start || "09:00"}–${r.dip_window_end || "10:00"})`
-      : `Window ${r.dip_window_start || "09:00"}–${r.dip_window_end || "10:00"} IST`;
+      ? `Fall Auto Window OPEN (09:15–10:00 IST)`
+      : `Fall auto 09:15–10:00 IST; approval after`;
     winEl.classList.toggle("pill-amber", !!snapshot.in_morning_window);
 
     const modeChip = $("modeChip");
@@ -461,7 +446,7 @@
 
     $("kpiPool").textContent = fmtINR(p.pending_rebuy_pool);
     $("kpiOrders").textContent = `${snapshot.daily_orders_count} / ${r.max_daily_orders}`;
-    $("kpiRuleSummary").textContent = `${r.require_same_day_move ? "Same-day" : "Multi-day"} · ${r.require_manual_approval ? "Approval ON" : "Auto"}`;
+    $("kpiRuleSummary").textContent = "Owned only · Approval ON (fall auto 09:15-10:00)";
 
     // Allocation bar
     const palette = ["#00d09c", "#38bdf8", "#f59e0b", "#60a5fa", "#fb7185", "#a3e635"];
@@ -502,22 +487,22 @@
     $("rulesGlanceStrip").innerHTML = `
       <div class="rg-card">
         <div class="rg-title">Profit Trail (+${r.profit_arm_pct}% Floor)</div>
-        <div class="rg-body">Arm at +${r.profit_arm_pct}% vs bought price</div>
+        <div class="rg-body">Arm at +${r.profit_arm_pct}% day change vs prev close/open</div>
         <div class="rg-sub">Sell on &gt;${r.trail_exit_drop_pct}% peak drop ${r.sell_if_below_profit_arm ? "OR below +" + r.profit_arm_pct + "%" : ""}</div>
       </div>
       <div class="rg-card">
-        <div class="rg-title">Rule A: Dip Buy (${r.dip_window_start || "09:00"}–${r.dip_window_end || "10:00"})</div>
-        <div class="rg-body">Dip -${r.dip_arm_pct ?? 4}% → Buy &gt;+${r.dip_rebound_buy_pct ?? 2}%</div>
-        <div class="rg-sub">Only enters on uprally in morning window</div>
+        <div class="rg-title">Fall Sell-Buyback (owned)</div>
+        <div class="rg-body">${r.enable_fall_sell_buyback ? `Sell at -${r.fall_sell_from_open_pct ?? 2}% vs open` : "Disabled"}</div>
+        <div class="rg-sub">Auto 09:15-10:00, approval after · Buy back +${r.fall_rebuy_rebound_pct ?? 1}% from trough or at sold price · carries next day</div>
       </div>
       <div class="rg-card">
-        <div class="rg-title">Rule B: Morning Open Sell</div>
-        <div class="rg-body">${r.enable_morning_open_dip_sell ? `Sell at -${r.morning_open_dip_sell_pct ?? 2}% from open` : "Disabled"}</div>
-        <div class="rg-sub">Re-buy max sh: &gt;+${r.morning_rebuy_rebound_pct ?? 2}% OR -max(₹${r.morning_rebuy_inr_discount ?? 5}, ${r.morning_rebuy_min_discount_pct ?? 0.4}%)</div>
+        <div class="rg-title">Watchlist / Scanner</div>
+        <div class="rg-body">Updates only — never traded</div>
+        <div class="rg-sub">No dip-buy rule</div>
       </div>
       <div class="rg-card">
         <div class="rg-title">Safety Gates</div>
-        <div class="rg-body">${r.require_same_day_move ? "Single-Day Moves Only" : "Multi-Day Allowed"} · ${r.require_manual_approval ? "Approval ON" : "Auto Exec"}</div>
+        <div class="rg-body">Owned only · Approval ON (fall auto 09:15-10:00)</div>
         <div class="rg-sub">Emergency SL: -${r.emergency_sl_pct}% from bought price</div>
       </div>
     `;
@@ -646,7 +631,7 @@
     // Render Owned Table
     $("ownedTbody").innerHTML = owned.length ? owned.map((s) => `
       <tr>
-        <td><div class="sym-name">${escapeHtml(s.symbol)}</div><div class="sym-meta">${escapeHtml(s.sector || "Equity")} · ${s.is_same_day ? "Today" : `${s.days_since_buy}d old`}</div></td>
+        <td><div class="sym-name">${escapeHtml(s.symbol)}</div><div class="sym-meta">${escapeHtml(s.sector || "Equity")} · ${`${s.days_since_buy}d old`}</div></td>
         <td><span class="badge b-${s.state}">${friendlyState(s.state)}</span></td>
         <td class="mono" style="font-weight:700;">${fmtINR(s.ltp)}</td>
         <td class="mono ${s.day_change_pct >= 0 ? "pos" : "neg"}">${fmtSignedINR(s.day_change)} (${fmtPct(s.day_change_pct)})</td>
@@ -664,7 +649,7 @@
       const prev = prevStockPrices.get(s.symbol);
       const flash = prev !== undefined && prev !== s.ltp ? (s.ltp > prev ? "tick-up" : "tick-down") : "";
       const dayCls = s.day_change_pct >= 0 ? "pos" : "neg";
-      const refPct = -s.dip_from_ref_pct;
+      const refPct = -s.open_change_pct;
       const refCls = refPct >= 0 ? "pos" : "neg";
       const pendPill = s.has_pending_approval ? `<span class="badge b-UPRUN_TRAILING">APPROVE</span>` : "";
 
@@ -696,13 +681,13 @@
             <div class="chg-sub mono">${fmtSignedINR(s.day_change)}</div>
           </div>
           <div class="chg-cell">
-            <div class="chg-k">vs ${escapeHtml(s.dip_ref_label || "Anchor")}</div>
+            <div class="chg-k">vs ${escapeHtml("Open")}</div>
             <div class="chg-v mono ${refCls}">${fmtPct(refPct)}</div>
-            <div class="chg-sub mono">${fmtSignedINR(s.dip_from_ref_diff)}</div>
+            <div class="chg-sub mono">${fmtSignedINR(s.open_change)}</div>
           </div>
           <div class="chg-cell">
-            <div class="chg-k">Dip Arm (-${s.effective_rules.dip_arm_pct ?? 4}%)</div>
-            <div class="chg-v mono info">${fmtINR(s.levels.dip_buy_price)}</div>
+            <div class="chg-k">Fall Sell (-2% open)</div>
+            <div class="chg-v mono info">${fmtINR(s.levels.fall_sell_price)}</div>
             <div class="chg-sub mono">Buy 09–10 AM</div>
           </div>
         </div>
@@ -727,9 +712,9 @@
         <td><span class="badge b-${s.state}">${friendlyState(s.state)}</span></td>
         <td class="mono" style="font-weight:700;">${fmtINR(s.ltp)}</td>
         <td class="mono ${s.day_change_pct >= 0 ? "pos" : "neg"}">${fmtSignedINR(s.day_change)} (${fmtPct(s.day_change_pct)})</td>
-        <td class="mono ${-s.dip_from_ref_pct >= 0 ? "pos" : "neg"}">${fmtSignedINR(s.dip_from_ref_diff)} (${fmtPct(-s.dip_from_ref_pct)})</td>
-        <td class="mono info">${fmtINR(s.levels.dip_buy_price)}</td>
-        <td class="mono">${s.levels.dip_rebound_trigger_price ? fmtINR(s.levels.dip_rebound_trigger_price) : "After dip arm"}</td>
+        <td class="mono ${-s.open_change_pct >= 0 ? "pos" : "neg"}">${fmtSignedINR(s.open_change)} (${fmtPct(-s.open_change_pct)})</td>
+        <td class="mono info">${fmtINR(s.levels.fall_sell_price)}</td>
+        <td class="mono">${s.levels.rebuy_trigger_price ? fmtINR(s.levels.rebuy_trigger_price) : "—"}</td>
         <td><span class="ind-mini">Score ${s.indicators?.conviction_score ?? 50}</span> <span class="ind-mini">RSI ${(s.indicators?.rsi ?? 50).toFixed(0)}</span></td>
         <td><button class="btn btn-sm" data-inspect="${escapeHtml(s.symbol)}">Chart</button></td>
       </tr>
@@ -823,7 +808,7 @@
     if (!s) return;
 
     $("inspTitle").textContent = `${s.symbol} — ${friendlyState(s.state)}`;
-    $("inspSubtitle").textContent = `${s.source} · ${s.exchange} CNC · ${s.sector || "Equity"}${s.quantity > 0 ? ` · ${s.is_same_day ? "Bought Today (Active)" : `Bought ${s.days_since_buy}d ago (Multi-day Blocked)`}` : ""}`;
+    $("inspSubtitle").textContent = `${s.source} · ${s.exchange} CNC · ${s.sector || "Equity"}${s.quantity > 0 ? ` · ${`Bought ${s.days_since_buy}d ago`}` : ""}`;
     $("btnInspSell").disabled = s.quantity <= 0;
 
     const scBox = $("inspScenarioBanner");
@@ -842,7 +827,7 @@
       ${s.quantity > 0
         ? `<div class="ipb-item"><span class="ipb-k">Since Bought (${fmtINR(s.avg_entry_price)})</span><span class="ipb-v mono ${buyCls}">${fmtSignedINR(s.entry_pnl_diff)}/sh (${fmtPct(s.entry_pnl_pct)})</span></div>
            <div class="ipb-item"><span class="ipb-k">Your Position (${s.quantity} sh)</span><span class="ipb-v mono ${s.unrealized_pnl >= 0 ? "pos" : "neg"}">${fmtSignedINR(s.unrealized_pnl)} P&amp;L</span></div>`
-        : `<div class="ipb-item"><span class="ipb-k">vs ${escapeHtml(s.dip_ref_label || "Anchor")} (${fmtINR(s.reference_price)})</span><span class="ipb-v mono ${-s.dip_from_ref_pct >= 0 ? "pos" : "neg"}">${fmtSignedINR(s.dip_from_ref_diff)} (${fmtPct(-s.dip_from_ref_pct)})</span></div>`}
+        : `<div class="ipb-item"><span class="ipb-k">vs ${escapeHtml("Open")} (${fmtINR(s.reference_price)})</span><span class="ipb-v mono ${-s.open_change_pct >= 0 ? "pos" : "neg"}">${fmtSignedINR(s.open_change)} (${fmtPct(-s.open_change_pct)})</span></div>`}
       <div class="ipb-item"><span class="ipb-k">Day Open</span><span class="ipb-v mono">${fmtINR(s.morning_open)}</span></div>
     `;
 
@@ -852,13 +837,13 @@
     const levelCells = [
       { k: "Bought / Target Price", v: s.quantity > 0 ? `${fmtINR(s.avg_entry_price)} (${s.quantity} sh)` : fmtINR(s.reference_price) },
       { k: `+${s.effective_rules.profit_arm_pct}% Trail Arm Floor`, v: lv.arm_price ? fmtINR(lv.arm_price) : "—" },
-      { k: `-${s.effective_rules.dip_arm_pct ?? 4}% Dip Arm Price`, v: lv.dip_buy_price ? fmtINR(lv.dip_buy_price) : "—" },
+      { k: "Fall Sell Price (-2% vs open)", v: lv.fall_sell_price ? fmtINR(lv.fall_sell_price) : "—" },
       { k: "Morning Open -2% Sell", v: lv.open_dip_sell_price ? fmtINR(lv.open_dip_sell_price) : "—" },
       { k: "Peak / Trail Sell Trigger", v: s.peak_price ? `${fmtINR(s.peak_price)} → ${fmtINR(lv.effective_trail_exit_price)}` : "—" },
       { k: "Emergency SL (-" + s.effective_rules.emergency_sl_pct + "%)", v: lv.emergency_sl_price && s.quantity > 0 ? fmtINR(lv.emergency_sl_price) : "—" },
       { k: "Sold Price / Cash Pool", v: s.sold_price ? `${fmtINR(s.sold_price)} (${fmtINR(s.proceeds_capital, 0)})` : "—" },
-      { k: "Trough / Re-buy Trigger", v: lv.rebuy_trigger_price ? `${fmtINR(s.trough_price)} → ${fmtINR(lv.rebuy_trigger_price)}` : (lv.dip_rebound_trigger_price ? fmtINR(lv.dip_rebound_trigger_price) : "—") },
-      { k: "Charge-Safe Discount Re-buy", v: lv.morning_rebuy_inr_price ? fmtINR(lv.morning_rebuy_inr_price) : "—" },
+      { k: "Trough / Re-buy Trigger", v: lv.rebuy_trigger_price ? `${fmtINR(s.trough_price)} → ${fmtINR(lv.rebuy_trigger_price)}` : ("—") },
+      { k: "Fall Buy-Back Trigger", v: lv.rebuy_trigger_price ? fmtINR(lv.rebuy_trigger_price) : "—" },
     ];
     $("inspLevels").innerHTML = levelCells.map((c) => `<div class="level-cell"><div class="k">${escapeHtml(c.k)}</div><div class="v">${escapeHtml(c.v)}</div></div>`).join("");
 
@@ -1037,9 +1022,8 @@
       if (lv.effective_trail_exit_price && sym.state === "UPRUN_TRAILING") hlines.push({ y: lv.effective_trail_exit_price, color: "#ef5350", label: `Sell < ${lv.effective_trail_exit_price.toFixed(1)}`, dash: [6, 3] });
       if (sym.sold_price && sym.state === "DOWNRUN_WAITING") hlines.push({ y: sym.sold_price, color: "#ef5350", label: `Sold ${sym.sold_price.toFixed(1)}`, dash: [4, 3] });
       if (lv.rebuy_trigger_price && sym.state === "DOWNRUN_WAITING") hlines.push({ y: lv.rebuy_trigger_price, color: "#38bdf8", label: `Rebuy ${lv.rebuy_trigger_price.toFixed(1)}`, dash: [5, 3] });
-      if (lv.morning_rebuy_inr_price && sym.state === "DOWNRUN_WAITING") hlines.push({ y: lv.morning_rebuy_inr_price, color: "#00d09c", label: `OR ≤ ${lv.morning_rebuy_inr_price.toFixed(1)}`, dash: [4, 4] });
-      if (sym.state === "IDLE_CASH" && lv.dip_buy_price) hlines.push({ y: lv.dip_buy_price, color: "#38bdf8", label: `Dip -${sym.effective_rules.dip_arm_pct ?? 4}% ${lv.dip_buy_price.toFixed(1)}`, dash: [5, 4] });
-      if (sym.state === "DIP_TRAILING" && lv.dip_rebound_trigger_price) hlines.push({ y: lv.dip_rebound_trigger_price, color: "#00d09c", label: `Buy > ${lv.dip_rebound_trigger_price.toFixed(1)}`, dash: [5, 3] });
+      if (lv.fall_sell_price && sym.quantity > 0) hlines.push({ y: lv.fall_sell_price, color: "#38bdf8", label: `Fall sell -2% open ${lv.fall_sell_price.toFixed(1)}`, dash: [5, 4] });
+      if (sym.state === "DIP_TRAILING" && lv.rebuy_trigger_price) hlines.push({ y: lv.rebuy_trigger_price, color: "#00d09c", label: `Buy > ${lv.rebuy_trigger_price.toFixed(1)}`, dash: [5, 3] });
     }
     if (showVwap && sym.indicators?.vwap) hlines.push({ y: sym.indicators.vwap, color: "#eab308", label: `VWAP ${sym.indicators.vwap.toFixed(1)}`, dash: [2, 2] });
 
@@ -1235,17 +1219,13 @@
   // ── Rules Form & Natural Language ─────────────────────────
   const RULE_FIELDS = [
     "profit_arm_pct", "trail_exit_drop_pct", "sell_if_below_profit_arm", "rebound_buy_pct",
-    "dip_arm_pct", "dip_rebound_buy_pct", "dip_window_start", "dip_window_end",
-    "enable_morning_open_dip_sell", "morning_open_dip_sell_pct", "morning_rebuy_rebound_pct",
-    "morning_rebuy_inr_discount", "morning_rebuy_min_discount_pct", "morning_rebuy_charge_safe",
-    "morning_selloff_window_start", "morning_selloff_window_end",
-    "dip_reference", "allow_dip_add_on_holding", "emergency_sl_pct",
-    "require_manual_approval", "require_same_day_move", "apply_same_day_to_emergency_sl",
+    "enable_fall_sell_buyback", "fall_sell_from_open_pct", "fall_rebuy_rebound_pct",
+    "emergency_sl_pct", "require_manual_approval",
     "base_order_capital", "max_capital_per_stock",
     "min_conviction_to_buy", "max_open_positions",
     "max_daily_orders", "limit_protection_pct",
     "require_lower_than_sell", "require_net_profit_rebuy", "use_conviction_sizing",
-    "morning_window_only", "require_indicator_confirm_dip", "require_indicator_confirm_rebuy",
+    "require_indicator_confirm_rebuy",
     "include_delivery_charges", "enable_dynamic_scanner",
   ];
 

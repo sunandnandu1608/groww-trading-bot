@@ -159,3 +159,21 @@ Design choices made (safer option, preserving Sunand's rules):
    `BOT_HOLIDAYS` in `.env` (chmod 600) on the server.
 3. Confirm Rule B beating dip-add in the morning window (H8) is intended.
 4. Pin `growwapi` version + hash-lock requirements once installed (M9).
+
+## Rules update 2026-12-30 (Sunand's clarified rules)
+- Trading rules apply ONLY to owned stocks; watchlist/scanner/unowned are
+  updates/alerts only and never create orders/approvals.
+- -4% dip-buy rule removed completely (config, validation, parser,
+  backtester, frontend); legacy DIP_TRAILING records convert to watchlist.
+- Fall sell-buyback: sell 100% at <=-2% vs today's open all session;
+  09:15-10:00 IST auto-executes with no approval (hardcoded window, engine
+  re-verifies), after 10:00 approval required. Buy back from proceeds at
+  min(sold price, trough x 1.01); carries across days; old charge-safe
+  discount-floor immediate rebuy removed.
+- +5% peak-trail arms on day change vs previous close OR today's open
+  (either reference, dated data only, fail closed), any bought date;
+  arming reference/floor stored. Sell/re-buy still approval-required.
+- -10% emergency SL vs avg entry, approval required.
+- Max-8-positions cap never blocks sells/buy-backs of existing holdings.
+- Per-symbol pause (enabled=false) freezes the symbol: no tick/signal/alert.
+- Rules version bumped to 3; stored legacy dip keys are dropped on load.

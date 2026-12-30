@@ -5,8 +5,8 @@ Safety model:
   capital ceiling, Rs60k/stock, max 8 positions, max 40 orders/day, 5%
   daily-loss kill). No API/NL update can exceed them.
 - Changes that *weaken* safety relative to the current value (raising base
-  capital from 0, disabling same-day/morning/floor protections, widening
-  windows, raising caps within ceilings, resuming, ...) require an explicit
+  capital from 0, disabling fall/floor protections,
+  raising caps within ceilings, resuming, ...) require an explicit
   confirm flag; callers must preview first.
 - Unknown keys are rejected, never silently merged.
 """
@@ -32,26 +32,11 @@ RULE_SCHEMA: Dict[str, Tuple[str, Any, Any]] = {
     "rebound_buy_pct": ("float", 0.2, 10.0),
     "require_lower_than_sell": ("bool", None, None),
     "require_net_profit_rebuy": ("bool", None, None),
-    "dip_buy_pct": ("float", 0.5, 15.0),
-    "dip_arm_pct": ("float", 0.5, 15.0),
-    "dip_rebound_buy_pct": ("float", 0.2, 10.0),
-    "dip_window_start": ("hhmm", None, None),
-    "dip_window_end": ("hhmm", None, None),
-    "dip_reference": ("enum", ("buy_price", "prev_close", "morning_open", "swing_high"), None),
-    "allow_dip_add_on_holding": ("bool", None, None),
-    "enable_morning_open_dip_sell": ("bool", None, None),
-    "morning_open_dip_sell_pct": ("float", 0.2, 10.0),
-    "morning_selloff_window_start": ("hhmm", None, None),
-    "morning_selloff_window_end": ("hhmm", None, None),
-    "morning_rebuy_rebound_pct": ("float", 0.2, 10.0),
-    "morning_rebuy_inr_discount": ("float", 0.0, 500.0),
-    "morning_rebuy_charge_safe": ("bool", None, None),
-    "morning_rebuy_min_discount_pct": ("float", 0.0, 5.0),
+    "enable_fall_sell_buyback": ("bool", None, None),
+    "fall_sell_from_open_pct": ("float", 0.2, 10.0),
+    "fall_rebuy_rebound_pct": ("float", 0.2, 10.0),
     "emergency_sl_pct": ("float", 1.0, 20.0),
-    "require_same_day_move": ("bool", None, None),
-    "apply_same_day_to_emergency_sl": ("bool", None, None),
     "require_manual_approval": ("bool", None, None),
-    "require_indicator_confirm_dip": ("bool", None, None),
     "require_indicator_confirm_rebuy": ("bool", None, None),
     "base_order_capital": ("float", 0.0, 60000.0),
     "max_capital_per_stock": ("float", 0.0, 60000.0),
@@ -59,10 +44,6 @@ RULE_SCHEMA: Dict[str, Tuple[str, Any, Any]] = {
     "min_conviction_to_buy": ("int", 35, 100),
     "max_open_positions": ("int", 1, 8),
     "limit_protection_pct": ("float", 0.0, 1.0),
-    "morning_window_only": ("bool", None, None),
-    "morning_start": ("hhmm", None, None),
-    "morning_end": ("hhmm", None, None),
-    "enforce_morning_on_exits": ("bool", None, None),
     "include_delivery_charges": ("bool", None, None),
     "enable_dynamic_scanner": ("bool", None, None),
     "scanner_max_stocks": ("int", 0, 4),
@@ -75,8 +56,8 @@ SYMBOL_FORBIDDEN = {
     "require_manual_approval", "base_order_capital", "max_capital_per_stock",
     "max_open_positions", "max_daily_orders", "daily_loss_kill_pct",
     "limit_protection_pct", "enable_dynamic_scanner", "scanner_max_stocks",
-    "morning_window_only", "morning_start", "morning_end",
     "include_delivery_charges", "min_conviction_to_buy",
+    "enable_fall_sell_buyback",
 }
 
 
@@ -116,45 +97,31 @@ def _is_weakening(key: str, old: Any, new: Any) -> bool:
     if old == new:
         return False
     # Raising money/caps or loosening a kill threshold weakens safety.
+    # Note: the fall auto-execution window (09:15-10:00 IST) is hardcoded in
+    # backend.config and is not a rule key, so it can never be widened here.
     if key in ("base_order_capital", "max_capital_per_stock", "max_open_positions",
                "max_daily_orders", "daily_loss_kill_pct", "limit_protection_pct",
                "scanner_max_stocks", "emergency_sl_pct", "profit_arm_pct",
-               "trail_exit_drop_pct", "dip_arm_pct", "dip_buy_pct",
-               "morning_open_dip_sell_pct"):
+               "trail_exit_drop_pct", "fall_sell_from_open_pct"):
         return float(new) > float(old)
-    if key in ("min_conviction_to_buy", "rebound_buy_pct", "dip_rebound_buy_pct",
-               "morning_rebuy_rebound_pct", "morning_rebuy_inr_discount",
-               "morning_rebuy_min_discount_pct"):
+    if key in ("min_conviction_to_buy", "rebound_buy_pct", "fall_rebuy_rebound_pct"):
         return float(new) < float(old)
-    # Turning a protection off weakens; turning scanner/dip-add on weakens.
+    # Turning a protection off weakens; turning the scanner on weakens.
     if key in ("sell_if_below_profit_arm", "require_lower_than_sell",
-               "require_net_profit_rebuy", "enable_morning_open_dip_sell",
-               "morning_rebuy_charge_safe", "require_same_day_move",
-               "morning_window_only", "include_delivery_charges",
-               "require_indicator_confirm_dip", "require_indicator_confirm_rebuy"):
+               "require_net_profit_rebuy", "enable_fall_sell_buyback",
+               "include_delivery_charges", "require_indicator_confirm_rebuy"):
         return old is True and new is False
-    if key in ("allow_dip_add_on_holding", "enable_dynamic_scanner",
-               "apply_same_day_to_emergency_sl"):
+    if key in ("enable_dynamic_scanner",):
         return old is False and new is True
-    if key in ("dip_window_end", "morning_selloff_window_end", "morning_end"):
-        return str(new) > str(old)
-    if key in ("dip_window_start", "morning_selloff_window_start", "morning_start"):
-        return str(new) < str(old)
     return False
 
 
 def normalize_rules(rules: Dict[str, Any]) -> Dict[str, Any]:
-    """Single source of truth: dip alias + unified morning window."""
-    out = dict(rules)
-    if "dip_arm_pct" in out:
-        out["dip_buy_pct"] = out["dip_arm_pct"]
-    # morning_start/end, dip window and selloff window are one window.
-    start = out.get("morning_start") or out.get("dip_window_start") or "09:00"
-    end = out.get("morning_end") or out.get("dip_window_end") or "10:00"
-    for k in ("morning_start", "dip_window_start", "morning_selloff_window_start"):
-        out[k] = start
-    for k in ("morning_end", "dip_window_end", "morning_selloff_window_end"):
-        out[k] = end
+    """Drop unknown/legacy keys (e.g. removed dip-buy keys from old DBs) and
+    force the hard invariants."""
+    out = {k: v for k, v in dict(rules).items() if k in RULE_SCHEMA}
+    for k, v in DEFAULT_RULES.items():
+        out.setdefault(k, v)
     out["require_manual_approval"] = True
     out["include_delivery_charges"] = True
     return out
@@ -185,25 +152,6 @@ def validate_rule_patch(
         raise RuleValidationError("require_manual_approval cannot be disabled")
     if clean.get("include_delivery_charges") is False:
         raise RuleValidationError("include_delivery_charges cannot be disabled")
-    # Unify aliases/windows inside the patch itself.
-    if "dip_buy_pct" in clean and "dip_arm_pct" not in clean:
-        clean["dip_arm_pct"] = clean["dip_buy_pct"]
-    if "dip_arm_pct" in clean:
-        clean["dip_buy_pct"] = clean["dip_arm_pct"]
-    for src, targets in (
-        ("morning_start", ("dip_window_start", "morning_selloff_window_start")),
-        ("morning_end", ("dip_window_end", "morning_selloff_window_end")),
-        ("dip_window_start", ("morning_start", "morning_selloff_window_start")),
-        ("dip_window_end", ("morning_end", "morning_selloff_window_end")),
-        ("morning_selloff_window_start", ("morning_start", "dip_window_start")),
-        ("morning_selloff_window_end", ("morning_end", "dip_window_end")),
-    ):
-        if src in clean:
-            for t in targets:
-                clean.setdefault(t, clean[src])
-    merged = normalize_rules({**current, **clean})
-    if parse_hhmm(merged["morning_end"]) <= parse_hhmm(merged["morning_start"]):
-        raise RuleValidationError("morning window end must be after start")
     weakening = [k for k, v in clean.items() if _is_weakening(k, current.get(k), v)]
     if weakening and not confirm_weakening:
         raise RuleValidationError(

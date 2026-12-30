@@ -29,20 +29,22 @@ def test_sl_exactly_minus10_and_uprun_gap():
     assert act.state_after == "STOPPED_COOLDOWN"
 
 
-def test_multiday_plus5_morning_selloff_still_sells():
+def test_old_holding_fall_sell_auto_morning():
     sym = _base_holding(avg_entry=100.0, qty=20, prev_close=110.0)
     sym["bought_date"] = "2020-01-01"
     sym["morning_open"] = 110.0
     act = evaluate_symbol(sym, 107.0, DEFAULT_RULES, IND, 200000.0, 1, current_hhmm="09:30")
-    assert act.action == "SELL" and act.is_morning_open_sell
+    assert act.action == "SELL" and act.is_fall_sell and act.auto_execute is True
 
 
-def test_missing_bought_date_fail_closed_but_sl_works():
+def test_missing_bought_date_still_arms_and_sl_works():
+    # Bought date never gates: +6% day change vs prev close/open arms.
     sym = _base_holding(avg_entry=100.0, qty=20)
     sym["bought_date"] = None
-    assert ev(sym, 106.0).action == "HOLD"
-    act = ev(sym, 89.0)
-    assert act.action == "SELL" and act.is_emergency_sl
+    act = evaluate_symbol(sym, 106.0, DEFAULT_RULES, IND, 200000.0, 1, current_hhmm="11:00")
+    assert act.state_after == "UPRUN_TRAILING"
+    act = evaluate_symbol(sym, 89.0, DEFAULT_RULES, IND, 200000.0, 1, current_hhmm="11:00")
+    assert act.action == "SELL" and act.is_emergency_sl and act.auto_execute is False
 
 
 def test_invalid_ltp_and_unknown_state_hold():
@@ -56,58 +58,75 @@ def test_invalid_ltp_and_unknown_state_hold():
     assert act.action == "HOLD" and act.updates.get("quantity") is None
 
 
-def test_base_zero_blocks_fresh_buy_not_rebuy():
+def test_base_zero_no_fresh_buy_path_rebuy_unaffected():
+    assert DEFAULT_RULES["base_order_capital"] == 0.0
+    # Watchlist/unowned never buys, whatever the price does.
     sym = _base_holding(avg_entry=1000.0, qty=0)
-    sym.update({"state": "DIP_TRAILING", "dip_trough_price": 950.0, "dip_arm_date": TODAY,
-                "anchor_buy_price": 1000.0})
-    act = evaluate_symbol(sym, 975.0, DEFAULT_RULES, IND, 200000.0, 0, current_hhmm="09:40")
-    assert act.action in ("HOLD", "STATE_UPDATE") and act.blocked_code == "NO_NEW_CAPITAL"
-    sym.update({"state": "DOWNRUN_WAITING", "sold_price": 1100.0,
-                "proceeds_capital": 20000.0, "trough_price": 1000.0, "sold_date": TODAY})
-    act = ev(sym, 1020.0, open_count=0)
+    sym.update({"source": "WATCHLIST", "state": "IDLE_CASH", "avg_entry_price": None})
+    act = evaluate_symbol(sym, 900.0, DEFAULT_RULES, IND, 200000.0, 0, current_hhmm="09:40")
+    assert act.action == "HOLD" and act.blocked_code == "WATCHLIST_ONLY"
+    # Proceeds re-buy still works with base capital Rs0.
+    sym = _base_holding(avg_entry=1000.0, qty=0)
+    sym.update({"state": "DOWNRUN_WAITING", "rebuy_mode": "PEAK_TRAIL",
+                "sold_price": 1100.0, "proceeds_capital": 20000.0,
+                "trough_price": 1000.0, "sold_date": TODAY})
+    act = evaluate_symbol(sym, 1020.0, DEFAULT_RULES, IND, 200000.0, 0, current_hhmm="11:00")
     assert act.action == "BUY" and act.is_rebuy
 
 
-def test_conviction_gate_and_insufficient_data():
+def test_rebuy_rule_driven_not_conviction_gated():
+    # Proceeds buy-backs follow Sunand's price rules; indicator conviction
+    # (often unavailable) must not block them.
     sym = _base_holding(avg_entry=1000.0, qty=0)
-    sym.update({"state": "DOWNRUN_WAITING", "sold_price": 1100.0,
-                "proceeds_capital": 20000.0, "trough_price": 1000.0, "sold_date": TODAY})
-    assert ev(sym, 1020.0, ind={"conviction_score": 34, "sizing_multiplier": 1.0}, open_count=0).action != "BUY"
-    assert ev(sym, 1020.0, ind={"conviction_score": None, "data_sufficient": False}, open_count=0).action != "BUY"
-    assert ev(sym, 1020.0, ind={"conviction_score": 35, "sizing_multiplier": 1.0}, open_count=0).action == "BUY"
+    sym.update({"state": "DOWNRUN_WAITING", "rebuy_mode": "PEAK_TRAIL",
+                "sold_price": 1100.0, "proceeds_capital": 20000.0,
+                "trough_price": 1000.0, "sold_date": TODAY})
+    for ind in ({"conviction_score": 0}, {"conviction_score": None, "data_sufficient": False}):
+        act = evaluate_symbol(sym, 1020.0, DEFAULT_RULES, ind, 200000.0, 0, current_hhmm="11:00")
+        assert act.action == "BUY"
 
 
-def test_rebuy_capped_60k_and_max_positions():
+def test_rebuy_capped_60k_position_cap_never_blocks_buyback():
     sym = _base_holding(avg_entry=1000.0, qty=0)
-    sym.update({"state": "DOWNRUN_WAITING", "sold_price": 1100.0,
-                "proceeds_capital": 500000.0, "trough_price": 1000.0, "sold_date": TODAY})
-    act = ev(sym, 1020.0, cash=500000.0, open_count=0)
+    sym.update({"state": "DOWNRUN_WAITING", "rebuy_mode": "PEAK_TRAIL",
+                "sold_price": 1100.0, "proceeds_capital": 500000.0,
+                "trough_price": 1000.0, "sold_date": TODAY})
+    act = evaluate_symbol(sym, 1020.0, DEFAULT_RULES, IND, 500000.0, 0, current_hhmm="11:00")
     assert act.action == "BUY" and act.quantity * 1020.0 <= 60000.0
-    act = ev(sym, 1020.0, cash=500000.0, open_count=8)
-    assert act.action != "BUY" and act.blocked_code == "MAX_POSITIONS"
+    # 10 holdings > max 8 positions: buy-back of existing holding still allowed.
+    act = evaluate_symbol(sym, 1020.0, DEFAULT_RULES, IND, 500000.0, 10, current_hhmm="11:00")
+    assert act.action == "BUY"
 
 
 def test_peak_rebuy_exactly_1p5_and_price_ceiling_rounding():
     sym = _base_holding(avg_entry=1000.0, qty=0)
-    sym.update({"state": "DOWNRUN_WAITING", "sold_price": 1076.0,
-                "proceeds_capital": 21470.0, "trough_price": 1000.0, "sold_date": TODAY})
-    assert ev(sym, 1015.0, open_count=0).action == "BUY"
-    assert ev(sym, 1075.999, open_count=0).action == "HOLD"  # rounds to sold price
+    sym.update({"state": "DOWNRUN_WAITING", "rebuy_mode": "PEAK_TRAIL",
+                "sold_price": 1076.0, "proceeds_capital": 21470.0,
+                "trough_price": 1000.0, "sold_date": TODAY})
+    assert evaluate_symbol(sym, 1015.0, DEFAULT_RULES, IND, 200000.0, 0,
+                           current_hhmm="11:00").action == "BUY"
+    assert evaluate_symbol(sym, 1075.999, DEFAULT_RULES, IND, 200000.0, 0,
+                           current_hhmm="11:00").action == "HOLD"  # rounds to sold price
 
 
 def test_session_window_boundaries():
     sym = _base_holding(avg_entry=500.0, qty=20, prev_close=500.0)
     sym["morning_open"] = 500.0
-    for hhmm, sells in (("09:14", False), ("09:15", True), ("10:00:00", True), ("10:00:01", False)):
+    # (time, sells, auto) — fall sell all session; auto only 09:15-<10:00.
+    for hhmm, sells, auto in (("09:14", False, False), ("09:15", True, True),
+                              ("09:59", True, True), ("10:00", True, False),
+                              ("15:30", True, False), ("15:31", False, False)):
         act = evaluate_symbol(sym, 489.0, DEFAULT_RULES, IND, 200000.0, 1, current_hhmm=hhmm)
         assert (act.action == "SELL") is sells, hhmm
+        assert act.auto_execute is auto, hhmm
 
 
 def test_arm_state_expiry_next_day():
     sym = _base_holding(avg_entry=100.0, qty=20)
-    sym.update({"state": "UPRUN_TRAILING", "peak_price": 110.0, "arm_date": "2020-01-01", "bought_date": "2020-01-01"})
-    act = ev(sym, 108.0)
-    assert act.state_after == "HOLDING"
+    sym.update({"state": "UPRUN_TRAILING", "peak_price": 110.0, "arm_date": "2020-01-01",
+                "bought_date": "2020-01-01", "prev_close": 110.0, "morning_open": 110.0})
+    act = evaluate_symbol(sym, 108.0, DEFAULT_RULES, IND, 200000.0, 1, current_hhmm="11:00")
+    assert act.state_after == "HOLDING"  # yesterday's arm expired, no re-arm today
 
 
 # --- validation / NL ---
@@ -122,17 +141,24 @@ def test_rule_validation_ceilings_and_approval_invariant():
     assert clean["base_order_capital"] == 25000 and weak
     with pytest.raises(RuleValidationError):
         validate_rule_patch({"bogus_key": 1}, DEFAULT_RULES, confirm_weakening=True)
+    # Removed dip-buy keys and any auto-window key are unknown -> rejected.
+    for bad in ({"dip_arm_pct": 4.0}, {"auto_window_end": "15:30"},
+                {"morning_end": "15:30"}, {"require_same_day_move": True}):
+        with pytest.raises(RuleValidationError):
+            validate_rule_patch(bad, DEFAULT_RULES, confirm_weakening=True)
     with pytest.raises(RuleValidationError):
         validate_rule_patch({"base_order_capital": 1000}, DEFAULT_RULES, confirm_weakening=True, symbol_scope=True)
 
 
 def test_stored_rules_sanitized():
     out = sanitize_stored_rules({"base_order_capital": 999999, "require_manual_approval": False,
-                                 "max_daily_orders": 100000, "evil": 1})
+                                 "max_daily_orders": 100000, "evil": 1,
+                                 "dip_arm_pct": 4.0, "morning_rebuy_rebound_pct": 2.0})
     assert out["base_order_capital"] == 0.0
     assert out["require_manual_approval"] is True
     assert out["max_daily_orders"] == 40
-    assert "evil" not in out
+    assert "evil" not in out and "dip_arm_pct" not in out
+    assert out["fall_rebuy_rebound_pct"] == 1.0
 
 
 def test_nl_negation():
@@ -141,6 +167,8 @@ def test_nl_negation():
     assert p["global_updates"].get("require_manual_approval") is True
     p = parse_natural_rule("auto execute orders", [])
     assert p["global_updates"].get("require_manual_approval") is not False
+    p = parse_natural_rule("auto execute fall rule till 15:30, buy the dip at -4%", [])
+    assert not any("dip" in k or "window" in k for k in p["global_updates"])
 
 
 # --- scanner / indicators / adapter ---

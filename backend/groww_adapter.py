@@ -38,7 +38,7 @@ class TokenBucketLimiter:
 class PaperSimAdapter:
     """
     Realistic NSE market simulator maintaining rolling OHLCV candle series per symbol.
-    Supports scripted scenarios so the user can visually verify Rules 1, 2, 3, -4% dip,
+    Supports scripted scenarios so the user can visually verify +5% peak-trail, fall sell-buyback,
     and -10% emergency SL in real time before connecting live Groww credentials.
     """
 
@@ -94,7 +94,7 @@ class PaperSimAdapter:
         Queue deterministic tick sequence to demonstrate every custom rule live:
           - 'uprun_trail_rebuy': rallies past +8%, dips 2.6% (SELL), drops more, rebounds +1.8% below sell (REBUY!)
           - 'hover_hold': rallies past +6%, hovers between +5.2% and +6.5% (<2% dip -> MUST HOLD!)
-          - 'dip_entry': drops -5.6% below prev_close/open -> triggers Dip BUY -> bounces +1.5%
+          - 'fall_sell_buyback': drops -2.4% below open -> fall SELL -> trough -> +1% rebound BUY-BACK
           - 'emergency_sl': plunges -11.2% below avg_entry -> triggers Emergency SL!
         """
         sym = symbol.upper()
@@ -141,16 +141,13 @@ class PaperSimAdapter:
             )
             label = "Upper-Range Hover (+5.2% to +7.2%, max drop 1.6% -> STRICT HOLD)"
 
-        elif scenario == "dip_entry":
+        elif scenario in ("fall_sell_buyback", "morning_open_selloff"):
             p0 = base_price
-            p_dip = base * 0.943  # -5.7% dip triggers BUY
-            p_bounce = p_dip * 1.025
-            pts = (
-                _interp(p0, p_dip, 8)
-                + _interp(p_dip, p_dip * 0.996, 3)
-                + _interp(p_dip * 0.996, p_bounce, 6)
-            )
-            label = "Morning Dip -5.7% (Triggers Conviction-Sized BUY) → +2.5% Bounce"
+            p_sell = base * 0.976   # -2.4% below day's open -> fall SELL 100%
+            p_trough = base * 0.95  # fall finishes at -5% vs open
+            p_rebuy = p_trough * 1.012  # +1.2% rise from trough -> BUY-BACK
+            pts = _interp(p0, p_sell, 6) + _interp(p_sell, p_trough, 5) + _interp(p_trough, p_rebuy, 6)
+            label = "Fall rule: Open -2.4% SELL -> Trough -5% -> +1.2% rise BUY-BACK"
 
         elif scenario == "emergency_sl":
             p0 = base_price
@@ -158,27 +155,11 @@ class PaperSimAdapter:
             pts = _interp(p0, p_crash, 10) + _interp(p_crash, p_crash * 0.99, 4)
             label = "Sharp Crash -11.2% (Triggers Hard Emergency SL -> Approval Prompt)"
 
-        elif scenario == "multiday_blocked":
+        elif scenario == "old_holding_plus5":
             p0 = base_price
-            p_hi = base * 1.058  # +5.8% vs bought price, BUT bought 7 days ago -> MUST BLOCK!
+            p_hi = base * 1.058  # +5.8% day change arms peak-trail (bought any day)
             pts = _interp(p0, p_hi, 8) + _interp(p_hi, base * 1.062, 5)
-            label = "Scenario 2: +5.8% After 7 Days (>1 day -> BLOCKED by Same-Day Rule)"
-
-        elif scenario == "dip_rebound_buy":
-            p0 = base_price
-            p_arm = base * 0.955    # -4.5% arms DIP_TRAILING (do NOT buy yet!)
-            p_trough = base * 0.942 # -5.8% lower bottom
-            p_buy = p_trough * 1.026# +2.6% (>2%) uprally from trough -> BUY approval!
-            pts = _interp(p0, p_arm, 5) + _interp(p_arm, p_trough, 4) + _interp(p_trough, p_buy, 6)
-            label = "Rule A: Dip -4.5% (Arm) → -5.8% (Trough) → +2.6% Uprally (BUY Approval)"
-
-        elif scenario == "morning_open_selloff":
-            p0 = base_price
-            p_sell = base * 0.976   # -2.4% below day's morning_open -> SELL 100% approval!
-            p_trough = p_sell * 0.985
-            p_rebuy = p_trough * 1.024  # +2.4% rebound below sold price -> REBUY max shares!
-            pts = _interp(p0, p_sell, 6) + _interp(p_sell, p_trough, 5) + _interp(p_trough, p_rebuy, 6)
-            label = "Rule B: Open -2.4% SELL → Trough → +2.4% Resurge (REBUY Max Shares)"
+            label = "Old holding: +5.8% day change arms peak-trail (bought date does not gate)"
 
         else:
             return "Unknown scenario"

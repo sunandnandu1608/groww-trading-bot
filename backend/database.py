@@ -66,6 +66,7 @@ class Database:
                     dip_trough_price REAL,
                     rebuy_mode TEXT,
                     arm_date TEXT, sold_date TEXT, dip_arm_date TEXT, dip_buy_done_date TEXT,
+                    arm_reference_price REAL, arm_floor_price REAL, arm_reference_type TEXT,
                     morning_open_date TEXT, prev_close_date TEXT, swing_high_date TEXT,
                     anchor_date TEXT, anchor_source TEXT, prev_tick_ltp REAL, prev_tick_date TEXT,
                     cost_basis_price REAL, tranches_json TEXT NOT NULL DEFAULT '[]',
@@ -185,6 +186,8 @@ class Database:
                 ("anchor_date","TEXT"),("anchor_source","TEXT"),
                 ("prev_tick_ltp","REAL"),("prev_tick_date","TEXT"),
                 ("cost_basis_price","REAL"),
+                ("arm_reference_price","REAL"),("arm_floor_price","REAL"),
+                ("arm_reference_type","TEXT"),
                 ("tranches_json","TEXT NOT NULL DEFAULT '[]'"),
             ]:
                 if col not in cols:
@@ -219,7 +222,7 @@ class Database:
                 "daily_realized_pnl": 0.0,
                 "daily_date": now_ist().strftime("%Y-%m-%d"),
                 "rules": DEFAULT_RULES,
-                "rules_version": 2,
+                "rules_version": 3,
                 "telegram_offset": 0,
                 "rejection_cooldowns": {},
             }
@@ -234,7 +237,7 @@ class Database:
         # Stored rules are untrusted: sanitize, and on legacy version reset
         # safety-critical values to defaults (base Rs0, approval, caps).
         stored_rules = self.get_setting("rules", {}) or {}
-        if self.get_setting("rules_version") != 2:
+        if self.get_setting("rules_version") != 3:
             safe = dict(DEFAULT_RULES)
             for k, v in sanitize_stored_rules(stored_rules).items():
                 if k not in ("base_order_capital", "max_capital_per_stock",
@@ -242,7 +245,7 @@ class Database:
                              "daily_loss_kill_pct", "require_manual_approval"):
                     safe[k] = v
             self.set_setting("rules", safe)
-            self.set_setting("rules_version", 2)
+            self.set_setting("rules_version", 3)
         else:
             self.set_setting("rules", sanitize_stored_rules(stored_rules))
         self.set_setting("mode", "PAPER")
@@ -306,7 +309,7 @@ class Database:
                     "proceeds_capital": 35370.40,
                     "trough_price": 1718.00,
                 },
-                # HDFCBANK bought 1 week ago (Scenario 2: multi-day move >1 day -> blocked!)
+                # HDFCBANK bought 1 week ago (old holding; day-change rules still apply)
                 {
                     "symbol": "HDFCBANK",
                     "source": "DEMO",
@@ -322,7 +325,7 @@ class Database:
                     "swing_high": 1695.00,
                     "ltp": 1688.00,
                 },
-                # Watchlist (waiting in cash for -4% morning dip entries)
+                # Watchlist (updates only, never traded)
                 {
                     "symbol": "TATAMOTORS",
                     "source": "DEMO",
@@ -407,6 +410,7 @@ class Database:
             for s in seed_stocks:
                 s["updated_at"] = ts
                 s.setdefault("morning_open_date", today_str)
+                s.setdefault("prev_close_date", week_ago_str)
                 s.setdefault("swing_high_date", today_str)
                 if s.get("state") == "UPRUN_TRAILING":
                     s.setdefault("arm_date", today_str)
@@ -476,7 +480,7 @@ class Database:
                 "INFO",
                 "SYSTEM",
                 None,
-                "GrowwPulse Bot initialized in PAPER mode with Morning Peak-Trail & Dip-Rebound strategy.",
+                "GrowwPulse Bot initialized in PAPER mode (owned-only rules: +5% peak-trail, fall sell-buyback, -10% SL).",
             )
 
     # --- Settings ---
@@ -606,6 +610,9 @@ class Database:
             "dip_trough_price": data.get("dip_trough_price", existing.get("dip_trough_price")),
             "rebuy_mode": data.get("rebuy_mode", existing.get("rebuy_mode")),
             "arm_date": data.get("arm_date", existing.get("arm_date")),
+            "arm_reference_price": data.get("arm_reference_price", existing.get("arm_reference_price")),
+            "arm_floor_price": data.get("arm_floor_price", existing.get("arm_floor_price")),
+            "arm_reference_type": data.get("arm_reference_type", existing.get("arm_reference_type")),
             "sold_date": data.get("sold_date", existing.get("sold_date")),
             "dip_arm_date": data.get("dip_arm_date", existing.get("dip_arm_date")),
             "dip_buy_done_date": data.get("dip_buy_done_date", existing.get("dip_buy_done_date")),

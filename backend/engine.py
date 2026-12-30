@@ -11,7 +11,7 @@ from datetime import timedelta
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from backend.config import (
-    APPROVAL_EXPIRY_MINUTES, estimate_cnc_charges, is_in_morning_window,
+    APPROVAL_EXPIRY_MINUTES, estimate_cnc_charges, is_auto_fall_window,
     is_in_nse_hours, is_trading_day, now_ist, redact_error, tick_align,
 )
 from backend.database import Database
@@ -19,7 +19,7 @@ from backend.groww_adapter import GrowwLiveAdapter, PaperSimAdapter
 from backend.indicators import analyze_indicators
 from backend.rule_parser import parse_natural_rule
 from backend.scanner import scan_candidates
-from backend.strategy import charge_safe_rebuy_discount, effective_rules, evaluate_symbol
+from backend.strategy import effective_rules, evaluate_symbol
 from backend.telegram_notifier import TelegramApprovalNotifier
 from backend.validation import validate_rule_patch, validate_symbol
 
@@ -42,8 +42,11 @@ _DEFAULT_INDICES: List[Dict[str, Any]] = [
 class TradingEngine:
     """Strategy loop + execution choke point.
 
-    Safety invariants: manual approval for every order (no auto-execute path);
-    approvals are mode-bound and expire; execution revalidates session, caps,
+    Safety invariants: manual approval for every order EXCEPT the fall
+    sell-buyback rule inside the hardcoded 09:15-10:00 IST window (engine
+    re-verifies rule + window before auto-executing); trading rules apply
+    only to owned stocks, watchlist/scanner are updates-only; approvals are
+    mode-bound and expire; execution revalidates session, caps,
     cash, quantity and price; broker fills (not signals) drive state; unknown
     broker status mutates nothing and pauses trading; fake/simulator/scanner
     data never drives LIVE orders."""
@@ -55,7 +58,7 @@ class TradingEngine:
         self.telegram = TelegramApprovalNotifier(db=db)
         self.tick_interval_sec: float = 1.6
         self.auto_tick: bool = True
-        self.bypass_morning_window_in_paper: bool = True
+        self.bypass_morning_window_in_paper: bool = False  # paper signals respect session by default
         self._running = False
         self._task: Optional[asyncio.Task] = None
         self._subscribers: Set[Callable[[Dict[str, Any]], Any]] = set()
@@ -210,23 +213,26 @@ class TradingEngine:
         self.db.set_setting("daily_realized_pnl", 0.0)
         self.db.cancel_pending_approvals()
         for sym in self.db.list_symbols():
+            if not sym.get("enabled", True):
+                continue  # paused symbols stay frozen across rollover
             updates: Dict[str, Any] = {"symbol": sym["symbol"]}
             if sym.get("ltp"):
                 updates["prev_close"] = sym["ltp"]
-                updates["prev_close_date"] = today  # dated today = set at rollover; strategy requires < today for prev_close ref, so stamp yesterday below
                 from datetime import date as _d, timedelta as _td
                 updates["prev_close_date"] = (_d.fromisoformat(today) - _td(days=1)).isoformat()
             updates["morning_open_date"] = None
             updates["swing_high_date"] = None
-            updates["dip_buy_done"] = False
-            updates["dip_buy_done_date"] = None
             if sym["state"] == "UPRUN_TRAILING" and sym.get("arm_date") != today:
-                updates.update({"state": "HOLDING", "peak_price": None, "arm_date": None})
-            elif sym["state"] == "DIP_TRAILING" and sym.get("dip_arm_date") != today:
+                updates.update({"state": "HOLDING", "peak_price": None, "arm_date": None,
+                                "arm_reference_price": None, "arm_floor_price": None,
+                                "arm_reference_type": None})
+            elif sym["state"] == "DIP_TRAILING":
                 updates.update({"state": "IDLE_CASH", "dip_trough_price": None, "dip_arm_date": None})
-            elif sym["state"] == "DOWNRUN_WAITING" and sym.get("sold_date") != today:
+            elif sym["state"] == "DOWNRUN_WAITING" and sym.get("sold_date") != today \
+                    and sym.get("rebuy_mode") == "PEAK_TRAIL":
                 updates.update({"state": "IDLE_CASH", "sold_price": None, "proceeds_capital": 0.0,
                                 "trough_price": None, "rebuy_mode": None, "sold_date": None})
+            # FALL_SELLOFF buy-back carries: sold_price/proceeds/trough persist.
             if sym.get("anchor_source") == "SCANNER_PREV_CLOSE" and sym.get("anchor_date") != today:
                 updates.update({"anchor_buy_price": None, "anchor_date": None, "anchor_source": None})
             self.db.upsert_symbol(updates)
@@ -241,68 +247,67 @@ class TradingEngine:
         qty = int(sym.get("quantity") or 0)
         peak, sold, trough = sym.get("peak_price"), sym.get("sold_price"), sym.get("trough_price")
         today = now_ist().strftime("%Y-%m-%d")
-        if qty > 0 and avg_entry:
-            ref_price, dip_ref_label = float(avg_entry), "bought"
-        elif cfg.get("dip_reference") == "morning_open" and sym.get("morning_open_date") in (None, today) and sym.get("morning_open"):
-            ref_price, dip_ref_label = float(sym["morning_open"]), "open"
-        elif cfg.get("dip_reference") == "prev_close" and sym.get("prev_close"):
-            ref_price, dip_ref_label = float(sym["prev_close"]), "prev_close"
-        elif cfg.get("dip_reference") == "swing_high" and sym.get("swing_high"):
-            ref_price, dip_ref_label = float(sym["swing_high"]), "swing_high"
-        elif sym.get("anchor_buy_price"):
-            ref_price, dip_ref_label = float(sym["anchor_buy_price"]), "anchor"
-        else:
-            ref_price, dip_ref_label = 0.0, "unknown"
-        prev_close = float(sym.get("prev_close") or 0.0)
-        morning_open = float(sym.get("morning_open") or 0.0)
-        arm_price = round(avg_entry * (1 + float(cfg["profit_arm_pct"]) / 100.0), 2) if avg_entry else None
+        prev_close = float(sym.get("prev_close") or 0.0) \
+            if sym.get("prev_close_date") and str(sym["prev_close_date"]) < today else 0.0
+        morning_open = float(sym.get("morning_open") or 0.0) \
+            if sym.get("morning_open_date") == today else 0.0
+        arm_floor = sym.get("arm_floor_price")
+        arm_price = round(float(arm_floor), 2) if arm_floor else None
         trail_exit_price = round(peak * (1 - float(cfg["trail_exit_drop_pct"]) / 100.0), 2) if peak else None
         eff_trail = max(trail_exit_price, arm_price) if (
             trail_exit_price is not None and arm_price is not None
             and cfg.get("sell_if_below_profit_arm", True)) else trail_exit_price
-        dip_trough = sym.get("dip_trough_price")
-        rebuy_mode = sym.get("rebuy_mode") or "PEAK_TRAIL"
-        if rebuy_mode == "MORNING_SELLOFF":
-            rebuy_trigger = round(float(trough) * (1 + float(cfg["morning_rebuy_rebound_pct"]) / 100.0), 2) if trough else None
-            eff_disc = charge_safe_rebuy_discount(
-                float(sold) if sold else 0.0, int(sym.get("initial_cycle_qty") or 0),
-                float(cfg["morning_rebuy_inr_discount"]), bool(cfg.get("morning_rebuy_charge_safe", True)),
-                float(cfg["morning_rebuy_min_discount_pct"]), True)
-            morning_rebuy_price = round(float(sold) - eff_disc, 2) if sold else None
+        rebuy_mode = sym.get("rebuy_mode")
+        if rebuy_mode in ("FALL_SELLOFF", "MORNING_SELLOFF"):
+            rebuy_trigger = round(min(float(sold), float(trough) * (1 + float(cfg["fall_rebuy_rebound_pct"]) / 100.0)), 2) \
+                if trough and sold else None
+        elif trough:
+            rebuy_trigger = round(float(trough) * (1 + float(cfg["rebound_buy_pct"]) / 100.0), 2)
         else:
-            rebuy_trigger = round(float(trough) * (1 + float(cfg["rebound_buy_pct"]) / 100.0), 2) if trough else None
-            morning_rebuy_price = None
+            rebuy_trigger = None
         ind = self._latest_indicators.get(sym["symbol"]) or {
             "conviction_score": None, "sizing_multiplier": 0.0, "data_sufficient": False,
             "signal_summary": ["No indicator data yet"]}
         bought_date = sym.get("bought_date")
-        is_same_day = bool(bought_date) and bought_date == today and qty > 0
         days_since = 0
         if bought_date:
             try:
                 from datetime import date as _d
                 days_since = max(0, (now_ist().date() - _d.fromisoformat(bought_date)).days)
             except Exception:
-                is_same_day = False
+                days_since = 0
+        watch_only = str(sym.get("source") or "").upper() in ("WATCHLIST", "SCANNER", "DEMO_SCANNER")
+        trading_eligible = (not watch_only) and (
+            (qty > 0 and bool(avg_entry)) or sym["state"] == "DOWNRUN_WAITING")
+        day_pct = round((ltp - prev_close) / prev_close * 100.0, 2) if prev_close else None
+        open_pct = round((ltp - morning_open) / morning_open * 100.0, 2) if morning_open else None
+        alert = None
+        if watch_only or not trading_eligible:
+            bits = []
+            if day_pct is not None:
+                bits.append(f"{day_pct:+.2f}% vs prev close")
+            if open_pct is not None:
+                bits.append(f"{open_pct:+.2f}% vs open")
+            alert = "Watchlist update only (no trading)" + (f": {', '.join(bits)}" if bits else "")
         bars = self.paper.get_candles(sym["symbol"], ltp or 100.0, prev_close or 100.0) \
             if sym.get("source") in DEMO_SOURCES else []
         return {
             **sym,
             "effective_rules": cfg,
-            "reference_price": ref_price,
-            "dip_ref_label": dip_ref_label,
+            "paused": not bool(sym.get("enabled", True)),
+            "reference_price": morning_open or prev_close or (float(avg_entry) if avg_entry else 0.0),
+            "is_same_day": bool(bought_date) and bought_date == today and qty > 0,
+            "trading_eligible": trading_eligible,
+            "watchlist_alert": alert,
             "day_change": round(ltp - prev_close, 2) if prev_close else 0.0,
-            "day_change_pct": round((ltp - prev_close) / prev_close * 100.0, 2) if prev_close else 0.0,
+            "day_change_pct": day_pct if day_pct is not None else 0.0,
             "open_change": round(ltp - morning_open, 2) if morning_open else 0.0,
-            "open_change_pct": round((ltp - morning_open) / morning_open * 100.0, 2) if morning_open else 0.0,
-            "dip_from_ref_diff": round(ltp - ref_price, 2) if ref_price else 0.0,
-            "dip_from_ref_pct": round((ref_price - ltp) / ref_price * 100.0, 2) if ref_price else 0.0,
+            "open_change_pct": open_pct if open_pct is not None else 0.0,
             "entry_pnl_diff": round(ltp - float(avg_entry), 2) if avg_entry and qty else 0.0,
             "entry_pnl_pct": round((ltp - float(avg_entry)) / float(avg_entry) * 100.0, 2) if avg_entry and qty else 0.0,
             "unrealized_pnl": round((ltp - float(avg_entry)) * qty, 2) if avg_entry and qty else 0.0,
             "drop_from_peak_pct": round((peak - ltp) / peak * 100.0, 2) if peak else None,
             "rebound_from_trough_pct": round((ltp - trough) / trough * 100.0, 2) if trough else None,
-            "is_same_day": is_same_day,
             "days_since_buy": days_since,
             "has_pending_approval": (sym["symbol"] in pending_symbols) if pending_symbols is not None
                                     else self.db.has_pending_approval(sym["symbol"]),
@@ -310,11 +315,9 @@ class TradingEngine:
                 "arm_price": arm_price, "trail_exit_price": trail_exit_price,
                 "effective_trail_exit_price": eff_trail,
                 "emergency_sl_price": round(avg_entry * (1 - float(cfg["emergency_sl_pct"]) / 100.0), 2) if avg_entry else None,
-                "dip_buy_price": round(ref_price * (1 - float(cfg["dip_arm_pct"]) / 100.0), 2) if ref_price else None,
-                "dip_rebound_trigger_price": round(float(dip_trough) * (1 + float(cfg["dip_rebound_buy_pct"]) / 100.0), 2) if dip_trough else None,
-                "open_dip_sell_price": round(morning_open * (1 - float(cfg["morning_open_dip_sell_pct"]) / 100.0), 2) if morning_open else None,
+                "fall_sell_price": round(morning_open * (1 - float(cfg["fall_sell_from_open_pct"]) / 100.0), 2) if morning_open else None,
+                "open_dip_sell_price": round(morning_open * (1 - float(cfg["fall_sell_from_open_pct"]) / 100.0), 2) if morning_open else None,
                 "rebuy_trigger_price": rebuy_trigger,
-                "morning_rebuy_inr_price": morning_rebuy_price,
                 "sold_price": sold,
             },
             "indicators": ind,
@@ -336,7 +339,8 @@ class TradingEngine:
         return {
             "timestamp_ist": dt.strftime("%Y-%m-%d %H:%M:%S IST"),
             "in_nse_hours": is_in_nse_hours(dt),
-            "in_morning_window": is_in_morning_window(rules["morning_start"], rules["morning_end"], dt),
+            "in_morning_window": is_auto_fall_window(dt),  # fall auto window 09:15-10:00 IST
+            "in_auto_fall_window": is_auto_fall_window(dt),
             "mode": mode,
             "paused": bool(self.db.get_setting("paused", False)),
             "kill_switch": bool(self.db.get_setting("kill_switch", False)),
@@ -461,10 +465,12 @@ class TradingEngine:
             pendings = [p for p in self.db.list_pending_approvals("PENDING", 100)
                         if p["id"] != approval_id]
             if side == "BUY":
-                invested = float(sym.get("avg_entry_price") or 0) * held if is_dip_add else 0.0
-                if invested + price * qty > float(rules.get("max_capital_per_stock", 60000.0)) + 1e-6:
+                if price * qty > float(rules.get("max_capital_per_stock", 60000.0)) + 1e-6:
                     return False, "Rs 60,000/stock cap would be breached.", None
-                if not is_dip_add and held == 0:
+                # Position cap applies to NEW positions only; a proceeds
+                # buy-back of an existing holding is never blocked by it
+                # (Sunand may hold more than max_open_positions).
+                if not is_rebuy and held == 0:
                     open_count = sum(1 for s in self.db.list_symbols() if int(s.get("quantity") or 0) > 0)
                     reserved_slots = sum(1 for p in pendings if p.get("reserved_slot"))
                     if open_count + reserved_slots >= int(rules.get("max_open_positions", 8)):
@@ -597,7 +603,7 @@ class TradingEngine:
                                   f"{reason} ({extra:+d} extra shares)", 
                                   {"qty": filled_qty, "price": fill_price, "charges": fill_charges})
             else:
-                self.db.log_event("TRADE", "DIP_ADD" if is_dip_add else "BUY", sym["symbol"], reason,
+                self.db.log_event("TRADE", "BUY", sym["symbol"], reason,
                                   {"qty": filled_qty, "price": fill_price, "cost": net,
                                    "charges": fill_charges})
             partial = filled_qty < qty
@@ -648,6 +654,8 @@ class TradingEngine:
     def _step_symbol(self, sym, rules, mode, paused, kill, available_cash,
                      open_count, orders_remaining, loss_kill, cooldowns, now_ts) -> None:
         symbol = sym["symbol"]
+        if not sym.get("enabled", True):
+            return  # per-symbol paused: frozen — no tick, signal, approval or alert
         is_demo = sym.get("source") in DEMO_SOURCES
         if mode == "LIVE":
             if is_demo:
@@ -659,7 +667,7 @@ class TradingEngine:
             today = now_ist().strftime("%Y-%m-%d")
             if sym.get("morning_open_date") != today and is_in_nse_hours(now_ist()):
                 # First fresh tick of the day approximates open only if near open;
-                # otherwise leave unknown (Rule B disabled) rather than fabricate.
+                # otherwise leave unknown (fall rule disabled) rather than fabricate.
                 if now_ist().strftime("%H:%M") <= "09:20":
                     sym["morning_open"] = ltp
                     sym["morning_open_date"] = today
@@ -675,13 +683,14 @@ class TradingEngine:
             self._latest_indicators[symbol] = ind
             bypass = False
         else:
-            # PAPER: simulator ticks for demo; non-demo paper symbols also use
-            # simulated ticks (labelled paper) so rules can be tested.
+            # PAPER: simulator ticks (labelled paper) so rules can be tested.
+            # Never fabricate a dated open/prev-close for real holdings:
+            # without real references the +5%/fall rules fail closed.
             base_ltp = float(sym.get("ltp") or sym.get("prev_close") or 100.0)
             ltp, _ = self.paper.next_tick(symbol, base_ltp, float(sym.get("prev_close") or base_ltp), sym["state"])
             sym["ltp"] = ltp
             today = now_ist().strftime("%Y-%m-%d")
-            if sym.get("morning_open_date") is None:
+            if is_demo and sym.get("morning_open_date") is None:
                 sym["morning_open_date"] = today
             if ltp > float(sym.get("swing_high") or 0):
                 sym["swing_high"] = ltp
@@ -709,19 +718,61 @@ class TradingEngine:
             self.db.upsert_symbol(sym)
             return
         if act.action in ("BUY", "SELL") and act.quantity > 0:
-            # Mandatory manual approval — hard invariant, no auto path.
             action_type = ("EMERGENCY_SL" if act.is_emergency_sl else
-                           "MORNING_OPEN_SELL" if act.is_morning_open_sell else
-                           "MORNING_SELLOFF_REBUY" if act.is_morning_rebuy else
+                           "FALL_SELL" if act.is_fall_sell else
+                           "FALL_REBUY" if act.is_fall_rebuy else
                            "REBUY" if act.is_rebuy else
-                           "DIP_ADD" if act.is_dip_add else
-                           "PEAK_TRAIL_SELL" if act.action == "SELL" else "DIP_REBOUND_BUY")
+                           "PEAK_TRAIL_SELL" if act.action == "SELL" else "BUY")
+            existing = [p for p in self.db.list_pending_approvals("PENDING", 100)
+                        if p["symbol"] == symbol]
+            if act.auto_execute:
+                # ONLY fall sell-buyback, ONLY 09:15-10:00 IST. Re-verify
+                # everything here; strategy flags alone never execute.
+                auto_ok = (
+                    action_type in ("FALL_SELL", "FALL_REBUY")
+                    and is_auto_fall_window(now_ist())
+                    and not paused and not kill
+                    and sym.get("enabled", True)
+                    and not existing
+                    and float(cooldowns.get(f"{symbol}:AUTO_FALL", 0)) <= now_ts
+                    and self.db.orders_today_count() < int(rules.get("max_daily_orders", 40))
+                )
+                if not auto_ok:
+                    self.db.upsert_symbol(sym)
+                    return
+                cfg = effective_rules(rules, sym)
+                limit_buf = float(cfg.get("limit_protection_pct", 0.35))
+                raw_limit = act.price * (1 + limit_buf / 100.0) if act.action == "BUY" \
+                    else act.price * (1 - limit_buf / 100.0)
+                limit_p = tick_align(raw_limit, act.action)
+                ok, msg, fill = self._execute_order(
+                    sym=sym, side=act.action, qty=act.quantity, price=act.price,
+                    reason=f"[AUTO fall rule 09:15-10:00, no approval] {act.reason}",
+                    state_before=act.state_before, state_after=act.state_after,
+                    is_rebuy=act.is_rebuy, is_emergency_sl=False,
+                    charges=act.estimated_charges, rules=rules, limit_price=limit_p)
+                if ok and fill:
+                    self._apply_fill_state(sym, {
+                        "side": act.action, "action_type": action_type,
+                        "state_after": act.state_after, "is_rebuy": act.is_rebuy,
+                        "is_emergency_sl": False}, fill)
+                    self.db.log_event("TRADE", "AUTO_FALL", symbol,
+                                      f"[{mode}] Auto-executed {action_type}: {act.action} "
+                                      f"{fill['filled_qty']} sh @ Rs {fill['fill_price']:.2f} "
+                                      f"(09:15-10:00 fall rule, no approval).")
+                else:
+                    cooldowns[f"{symbol}:AUTO_FALL"] = now_ts + 300
+                    self.db.set_setting("rejection_cooldowns", cooldowns)
+                    self.db.log_event("WARN", "AUTO_FALL", symbol,
+                                      f"Auto {action_type} not executed: {msg} "
+                                      "5-min cooldown before retry.")
+                    self.db.upsert_symbol(sym)
+                return
+            # Everything else: mandatory manual approval.
             rej_key = f"{symbol}:{action_type}"
             if float(cooldowns.get(rej_key, 0)) > now_ts and not act.is_emergency_sl:
                 self.db.upsert_symbol(sym)
                 return
-            existing = [p for p in self.db.list_pending_approvals("PENDING", 100)
-                        if p["symbol"] == symbol]
             if existing:
                 if act.is_emergency_sl and not any(p.get("is_emergency_sl") for p in existing):
                     self.db.cancel_pending_approvals(symbol=symbol, only_lower_priority=True)
@@ -743,11 +794,11 @@ class TradingEngine:
                 "gross_value": gross, "charges": act.estimated_charges, "net_value": net,
                 "reason": act.reason, "state_before": act.state_before,
                 "state_after": act.state_after, "is_rebuy": act.is_rebuy,
-                "is_dip_add": act.is_dip_add, "is_emergency_sl": act.is_emergency_sl,
+                "is_dip_add": False, "is_emergency_sl": act.is_emergency_sl,
                 "updates": act.updates, "mode": mode, "expires_at": expires,
                 "nonce": secrets.token_hex(8),
                 "reserved_cash": net if act.action == "BUY" else 0.0,
-                "reserved_slot": bool(act.action == "BUY" and not act.is_dip_add
+                "reserved_slot": bool(act.action == "BUY" and not act.is_rebuy
                                       and int(sym.get("quantity") or 0) == 0),
             })
             if self.telegram.configured:
@@ -829,8 +880,8 @@ class TradingEngine:
             if fill.get("partial"):
                 return  # _execute_order already set remaining HOLDING
             rebuy_mode = None
-            if item["action_type"] == "MORNING_OPEN_SELL":
-                rebuy_mode = "MORNING_SELLOFF"
+            if item["action_type"] in ("FALL_SELL", "MORNING_OPEN_SELL"):
+                rebuy_mode = "FALL_SELLOFF"
             elif item["action_type"] == "PEAK_TRAIL_SELL":
                 rebuy_mode = "PEAK_TRAIL"
             state_after = item["state_after"] if rebuy_mode else (
@@ -841,6 +892,7 @@ class TradingEngine:
                        "proceeds_capital": net if rebuy_mode else 0.0,
                        "trough_price": fill_price if rebuy_mode else None,
                        "rebuy_mode": rebuy_mode, "peak_price": None, "arm_date": None,
+                       "arm_reference_price": None, "arm_floor_price": None, "arm_reference_type": None,
                        "dip_trough_price": None, "dip_arm_date": None,
                        "initial_cycle_qty": filled, "tranches": [],
                        "last_action_at": now_ist().isoformat()}
@@ -848,20 +900,7 @@ class TradingEngine:
                 updates.update({"anchor_buy_price": None, "anchor_date": None, "anchor_source": None})
             self.db.upsert_symbol(updates)
             return
-        # BUY
-        if item.get("is_dip_add"):
-            new_qty = held + filled
-            cost_basis = float(sym.get("cost_basis_price") or sym.get("avg_entry_price") or fill_price)
-            new_cost = round((cost_basis * held + fill_price * filled) / new_qty, 2) if new_qty else fill_price
-            tranches = list(sym.get("tranches") or []) + [
-                {"qty": filled, "price": fill_price, "bought_date": today, "source": "DIP_ADD"}]
-            self.db.upsert_symbol({"symbol": sym["symbol"], "state": "HOLDING",
-                                   "quantity": new_qty, "cost_basis_price": new_cost,
-                                   "dip_buy_done": True, "dip_buy_done_date": today,
-                                   "dip_trough_price": None, "dip_arm_date": None,
-                                   "tranches": tranches,
-                                   "last_action_at": now_ist().isoformat()})
-            return
+        # BUY (proceeds buy-back)
         proceeds_left = 0.0
         if item.get("is_rebuy"):
             proceeds_left = max(0.0, round(float(sym.get("proceeds_capital") or 0) - net, 2)) \
@@ -874,6 +913,7 @@ class TradingEngine:
                                "proceeds_capital": proceeds_left,
                                "sold_price": None, "sold_date": None, "trough_price": None,
                                "rebuy_mode": None, "peak_price": None, "arm_date": None,
+                               "arm_reference_price": None, "arm_floor_price": None, "arm_reference_type": None,
                                "dip_trough_price": None, "dip_arm_date": None,
                                "dip_buy_done": False, "dip_buy_done_date": None,
                                "cycles_completed": fresh.get("cycles_completed", sym.get("cycles_completed", 0)),
@@ -950,7 +990,8 @@ class TradingEngine:
     def add_symbol(self, symbol: str, source: str = "WATCHLIST", price: float = 1000.0,
                    sector: str = "Equity", quantity: int = 0,
                    avg_entry_price: Optional[float] = None,
-                   bought_date: Optional[str] = None, exchange: str = "NSE") -> Dict[str, Any]:
+                   bought_date: Optional[str] = None, exchange: str = "NSE",
+                   enabled: bool = True) -> Dict[str, Any]:
         sym_u = validate_symbol(symbol)
         if price is None or not math.isfinite(float(price)) or float(price) <= 0:
             raise ValueError("price must be positive")
@@ -960,11 +1001,11 @@ class TradingEngine:
         today = now_ist().strftime("%Y-%m-%d")
         rec = self.db.upsert_symbol({
             "symbol": sym_u, "exchange": exchange.upper(), "source": source.upper(),
-            "sector": sector, "state": state,
+            "sector": sector, "state": state, "enabled": enabled,
             "prev_close": float(price), "prev_close_date": None,
             "morning_open": float(price), "morning_open_date": None,
             "swing_high": float(price), "swing_high_date": None,
-            "anchor_buy_price": float(price), "anchor_date": today, "anchor_source": "MANUAL",
+            "anchor_buy_price": None, "anchor_date": None, "anchor_source": None,
             "last_buy_price": avg_entry_price if state == "HOLDING" else None,
             "bought_date": bought_date if state == "HOLDING" else None,
             "ltp": float(price), "quantity": quantity, "initial_cycle_qty": quantity,
@@ -974,7 +1015,7 @@ class TradingEngine:
                            "bought_date": bought_date, "source": "MANUAL"}]
                          if state == "HOLDING" else []),
         })
-        self.db.log_event("INFO", "WATCHLIST", sym_u, f"Added {sym_u} to {source.upper()} ({state}).")
+        self.db.log_event("INFO", "WATCHLIST", sym_u, f"Added {sym_u} to {source.upper()} ({state})" + ("" if enabled else " PAUSED") + ".")
         return rec
 
     def refresh_scanner(self) -> List[Dict[str, Any]]:
@@ -1135,8 +1176,9 @@ class TradingEngine:
             "dip_trough_price": None, "dip_arm_date": None, "sold_price": None,
             "sold_date": None, "proceeds_capital": 0.0, "rebuy_mode": None,
             "dip_buy_done": False, "dip_buy_done_date": None,
-            "anchor_buy_price": anchor, "anchor_date": today, "anchor_source": "MANUAL",
+            "arm_reference_price": None, "arm_floor_price": None, "arm_reference_type": None,
+            "anchor_buy_price": None, "anchor_date": None, "anchor_source": None,
         })
         self.db.log_event("INFO", "STATE", sym["symbol"],
-                          f"Re-armed {sym['symbol']} into {new_state} with fresh anchor Rs {anchor}.")
+                          f"Re-armed {sym['symbol']} into {new_state}.")
         return True, f"{sym['symbol']} re-armed -> {new_state}"

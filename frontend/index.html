@@ -166,11 +166,11 @@
           <span id="cntDOWNRUN_WAITING" class="pipe-count info">0</span>
         </button>
         <button class="pipe-node" data-state-filter="DIP_TRAILING">
-          <span class="pipe-title">Dip Armed (-4%)</span>
+          <span class="pipe-title">Buy-Back Waiting</span>
           <span id="cntDIP_TRAILING" class="pipe-count info">0</span>
         </button>
         <button class="pipe-node" data-state-filter="IDLE_CASH">
-          <span class="pipe-title">Watching Dip</span>
+          <span class="pipe-title">Watchlist (updates)</span>
           <span id="cntIDLE_CASH" class="pipe-count">0</span>
         </button>
         <button class="pipe-node" data-state-filter="STOPPED_COOLDOWN">
@@ -239,7 +239,7 @@
         <div class="section-header">
           <div>
             <h2>My Watchlist <span id="watchCountBadge" class="count-pill count-sky">0</span></h2>
-            <p class="section-sub">Stocks you are tracking for a fresh entry — waits for <strong>-4% dip arm</strong> then <strong>&gt;+2% uprally</strong> between <strong>09:00–10:00 AM IST</strong>.</p>
+            <p class="section-sub">Watchlist/scanner stocks are <strong>updates only</strong> — the bot never trades them. Trading rules apply only to stocks you own.</p>
           </div>
           <button id="btnQuickAddWatch" class="btn btn-sm">+ Add Watchlist Stock</button>
         </div>
@@ -253,7 +253,7 @@
                 <th>Live Price</th>
                 <th>Day Change</th>
                 <th>vs Anchor Price</th>
-                <th>-4% Dip Trigger</th>
+                <th>Fall Sell (-2% open)</th>
                 <th>&gt;+2% Buy Trigger</th>
                 <th>Indicators</th>
                 <th></th>
@@ -379,10 +379,10 @@
               <div class="scenario-bar">
                 <button class="btn btn-sm btn-amber" data-scenario="uprun_trail_rebuy">1. +8.8% → Sell → Re-buy</button>
                 <button class="btn btn-sm btn-primary" data-scenario="hover_hold">2. Upper Hover (HOLD)</button>
-                <button class="btn btn-sm btn-sky" data-scenario="dip_rebound_buy">3. Dip -4% → +2.6% Buy</button>
-                <button class="btn btn-sm btn-danger" data-scenario="morning_open_selloff">4. Open -2% Sell → Re-buy</button>
+                <button class="btn btn-sm btn-sky" data-scenario="fall_sell_buyback">3. Fall -2% Sell → Buy-Back</button>
+                <button class="btn btn-sm btn-danger" data-scenario="hover_hold">4. Upper Hover (HOLD)</button>
                 <button class="btn btn-sm btn-danger" data-scenario="emergency_sl">5. -11.2% Emergency SL</button>
-                <button class="btn btn-sm" data-scenario="multiday_blocked">6. Multi-Day (Blocked)</button>
+                <button class="btn btn-sm" data-scenario="old_holding_plus5">6. Old Holding +5% Day</button>
               </div>
             </div>
           </div>
@@ -464,15 +464,15 @@
       <div class="overview-grid" style="grid-template-columns:1.35fr 0.65fr;">
         <div class="panel">
           <div class="panel-header">
-            <h2 class="panel-title">Strategy Rules &amp; Morning Windows</h2>
+            <h2 class="panel-title">Strategy Rules (owned stocks only)</h2>
             <button id="btnSaveRulesForm" class="btn btn-primary btn-sm">Save All Rules</button>
           </div>
           <div class="panel-body">
             <div class="form-grid" id="rulesFormGrid">
               <div class="field">
-                <label>Profit Arm Mark (+% from Bought): <span id="lbl_profit_arm_pct" class="mono pos">5.0%</span></label>
+                <label>Profit Arm Mark (+% day change): <span id="lbl_profit_arm_pct" class="mono pos">5.0%</span></label>
                 <input id="r_profit_arm_pct" type="number" step="0.1" min="0.5" max="50" />
-                <span class="field-hint">Cross +5% above your bought price to arm Peak-Trail.</span>
+                <span class="field-hint">Day change +5% vs prev close OR open arms Peak-Trail (owned only).</span>
               </div>
               <div class="field">
                 <label>Trail Exit Drop (&gt; % from peak): <span id="lbl_trail_exit_drop_pct" class="mono warn">2.0%</span></label>
@@ -485,58 +485,14 @@
                 <span class="field-hint">Rule 3: bounce ≥ this % below sold price.</span>
               </div>
               <div class="field">
-                <label>Rule A — Dip Arm (-%): <span id="lbl_dip_arm_pct" class="mono">4.0%</span></label>
-                <input id="r_dip_arm_pct" type="number" step="0.1" min="0.5" max="30" />
-                <span class="field-hint">Wait until dip crosses -4% before tracking rebound.</span>
+                <label>Fall Sell vs Open (-%): <span id="lbl_fall_sell_from_open_pct" class="mono neg">2.0%</span></label>
+                <input id="r_fall_sell_from_open_pct" type="number" step="0.1" min="0.2" max="15" />
+                <span class="field-hint">Owned stock: sell 100% at -2% vs today's open. Auto 09:15-10:00, approval after.</span>
               </div>
               <div class="field">
-                <label>Rule A — Dip Uprally BUY (&gt; +%): <span id="lbl_dip_rebound_buy_pct" class="mono pos">2.0%</span></label>
-                <input id="r_dip_rebound_buy_pct" type="number" step="0.1" min="0.2" max="20" />
-                <span class="field-hint">After -4% dip, buy ONLY after uprally &gt; +2%.</span>
-              </div>
-              <div class="field">
-                <label>Rule A — Dip Window Start / End (IST)</label>
-                <div style="display:flex;gap:6px;">
-                  <input id="r_dip_window_start" type="text" placeholder="09:00" />
-                  <input id="r_dip_window_end" type="text" placeholder="10:00" />
-                </div>
-                <span class="field-hint">Strictly allowed between 09:00 and 10:00 AM IST.</span>
-              </div>
-              <div class="field">
-                <label>Rule B — Open Dip Sell (-%): <span id="lbl_morning_open_dip_sell_pct" class="mono neg">2.0%</span></label>
-                <input id="r_morning_open_dip_sell_pct" type="number" step="0.1" min="0.2" max="15" />
-                <span class="field-hint">Sell owned stock if down ≥ 2% from day's open before 10 AM.</span>
-              </div>
-              <div class="field">
-                <label>Rule B — Re-buy Resurge (&gt; +%): <span id="lbl_morning_rebuy_rebound_pct" class="mono info">2.0%</span></label>
-                <input id="r_morning_rebuy_rebound_pct" type="number" step="0.1" min="0.2" max="20" />
-                <span class="field-hint">OR Gate 1: rebound &gt; +2% AND still below sold price.</span>
-              </div>
-              <div class="field">
-                <label>Rule B — Re-buy INR Discount (₹)</label>
-                <input id="r_morning_rebuy_inr_discount" type="number" step="0.5" min="0.5" max="500" />
-                <span class="field-hint">OR Gate 2: price ≤ sold price − max(₹5, 0.4%).</span>
-              </div>
-              <div class="field">
-                <label>Rule B — Sell-Off Window (IST)</label>
-                <div style="display:flex;gap:6px;">
-                  <input id="r_morning_selloff_window_start" type="text" placeholder="09:00" />
-                  <input id="r_morning_selloff_window_end" type="text" placeholder="10:00" />
-                </div>
-              </div>
-              <div class="field">
-                <label>Rule B — Min Discount % (Charge-Safe)</label>
-                <input id="r_morning_rebuy_min_discount_pct" type="number" step="0.05" min="0.1" max="5" />
-                <span class="field-hint">Protects high-priced stocks against CNC charges.</span>
-              </div>
-              <div class="field">
-                <label>Reference Price (unowned stocks)</label>
-                <select id="r_dip_reference">
-                  <option value="buy_price">Bought Price / Target Anchor (Default)</option>
-                  <option value="prev_close">Previous Close</option>
-                  <option value="morning_open">Morning Open</option>
-                  <option value="swing_high">Recent Swing High</option>
-                </select>
+                <label>Fall Buy-Back Rise from Trough (+%): <span id="lbl_fall_rebuy_rebound_pct" class="mono info">1.0%</span></label>
+                <input id="r_fall_rebuy_rebound_pct" type="number" step="0.1" min="0.2" max="20" />
+                <span class="field-hint">Buy back with proceeds after +1% rise from trough, or at sold price. Carries to next day.</span>
               </div>
               <div class="field">
                 <label>Hard Emergency SL (-% from Bought): <span id="lbl_emergency_sl_pct" class="mono neg">10.0%</span></label>
@@ -571,26 +527,14 @@
             <div class="section-label" style="margin-top:18px;">Safety &amp; Confirmation Toggles</div>
             <div class="form-grid" style="grid-template-columns:repeat(auto-fit,minmax(260px,1fr));">
               <div class="toggle-row">
-                <div><strong>Require Manual Approval (Every Order)</strong><div class="field-hint">Always ask before ANY buy or sell executes</div></div>
+                <div><strong>Require Manual Approval</strong><div class="field-hint">Approval for all orders except fall sell-buyback 09:15-10:00 IST</div></div>
                 <input id="r_require_manual_approval" type="checkbox" />
               </div>
               <div class="toggle-row">
-                <div><strong>Morning Open -2% Sell-Off (Rule B)</strong><div class="field-hint">Before 10 AM sell owned stock at -2% from opening price</div></div>
-                <input id="r_enable_morning_open_dip_sell" type="checkbox" />
+                <div><strong>Fall Sell-Buyback (owned only)</strong><div class="field-hint">Sell at -2% vs open; auto 09:15-10:00, approval after; buy back +1% from trough</div></div>
+                <input id="r_enable_fall_sell_buyback" type="checkbox" />
               </div>
-              <div class="toggle-row">
-                <div><strong>Single-Day Move Only (+5% / -4%)</strong><div class="field-hint">Ignore moves reached over &gt;1 day</div></div>
-                <input id="r_require_same_day_move" type="checkbox" />
-              </div>
-              <div class="toggle-row">
-                <div><strong>Same-Day Rule on Emergency SL (-10%)</strong><div class="field-hint">Off = protect capital across days</div></div>
-                <input id="r_apply_same_day_to_emergency_sl" type="checkbox" />
-              </div>
-              <div class="toggle-row">
-                <div><strong>Dip-Add on Held Stock (Rule A)</strong><div class="field-hint">When held stock dips -4% &amp; rebounds &gt;+2%, add once</div></div>
-                <input id="r_allow_dip_add_on_holding" type="checkbox" />
-              </div>
-              <div class="toggle-row">
+                                                        <div class="toggle-row">
                 <div><strong>Sell Immediately Below +5% Floor</strong><div class="field-hint">While trailing, sell at once if price falls &lt; +5%</div></div>
                 <input id="r_sell_if_below_profit_arm" type="checkbox" />
               </div>
@@ -598,11 +542,7 @@
                 <div><strong>Lower-than-Sell Re-buy Gate</strong><div class="field-hint">Rule 3: strictly block re-buy if LTP ≥ sold price</div></div>
                 <input id="r_require_lower_than_sell" type="checkbox" />
               </div>
-              <div class="toggle-row">
-                <div><strong>Charge-Safe Rule B Discount</strong><div class="field-hint">Enforce max(₹5, 0.4% of sold price)</div></div>
-                <input id="r_morning_rebuy_charge_safe" type="checkbox" />
-              </div>
-              <div class="toggle-row">
+                            <div class="toggle-row">
                 <div><strong>Net-Profit Re-buy Cushion</strong><div class="field-hint">Ensure re-buy discount covers round-trip charges</div></div>
                 <input id="r_require_net_profit_rebuy" type="checkbox" />
               </div>
@@ -610,15 +550,7 @@
                 <div><strong>Conviction-Based Risk Sizing</strong><div class="field-hint">Scale CNC 1x cash 0.5x–1.5x by all signals</div></div>
                 <input id="r_use_conviction_sizing" type="checkbox" />
               </div>
-              <div class="toggle-row">
-                <div><strong>Morning-Window Only (Entries)</strong><div class="field-hint">Focus dip entries in early morning IST window</div></div>
-                <input id="r_morning_window_only" type="checkbox" />
-              </div>
-              <div class="toggle-row">
-                <div><strong>Indicator Confirm on Dip</strong><div class="field-hint">Require conviction ≥ min before dip BUY</div></div>
-                <input id="r_require_indicator_confirm_dip" type="checkbox" />
-              </div>
-              <div class="toggle-row">
+                                          <div class="toggle-row">
                 <div><strong>Indicator Confirm on Re-buy</strong><div class="field-hint">Require conviction ≥ min before re-buy</div></div>
                 <input id="r_require_indicator_confirm_rebuy" type="checkbox" />
               </div>
@@ -766,7 +698,7 @@
             </div>
             <div class="section-label">Paper Window Override</div>
             <div class="toggle-row">
-              <div><strong>Bypass Morning Window in Paper Mode</strong><div class="field-hint">Lets you test Rule A/B scenarios anytime outside 09:00–10:00 IST</div></div>
+              <div><strong>Bypass Morning Window in Paper Mode</strong><div class="field-hint">Paper only: lets signals fire outside session for testing (auto window still 09:15-10:00 IST)</div></div>
               <input id="chkBypassMorning" type="checkbox" checked />
             </div>
           </div>

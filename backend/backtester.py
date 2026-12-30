@@ -107,18 +107,18 @@ def _execute(symbol, rules, candles, initial_capital, start_price, regime,
             cash -= qty * start_price + estimate_cnc_charges("BUY", start_price, qty, True)
             avg_entry = start_price
     rec: Dict[str, Any] = {
-        "symbol": symbol.upper(), "enabled": True,
+        "symbol": symbol.upper(), "enabled": True, "source": "PORTFOLIO",
         "state": "HOLDING" if qty else "IDLE_CASH", "avg_entry_price": avg_entry,
         "cost_basis_price": avg_entry, "quantity": qty, "initial_cycle_qty": qty,
-        "prev_close": start_price, "prev_close_date": None,
+        "prev_close": start_price, "prev_close_date": "2026-01-02",
         "morning_open": start_price, "morning_open_date": first_day,
         "swing_high": start_price, "swing_high_date": first_day,
-        "anchor_buy_price": start_price, "anchor_date": first_day, "anchor_source": "MANUAL",
+        "anchor_buy_price": None, "anchor_date": None, "anchor_source": None,
         "last_buy_price": avg_entry, "bought_date": first_day if qty else None,
-        "dip_buy_done": False, "dip_buy_done_date": None, "ltp": start_price,
+        "ltp": start_price,
         "peak_price": None, "arm_date": None, "sold_price": None, "sold_date": None,
-        "proceeds_capital": 0.0, "trough_price": None, "dip_trough_price": None,
-        "dip_arm_date": None, "rebuy_mode": None, "rule_overrides": {},
+        "proceeds_capital": 0.0, "trough_price": None, "rebuy_mode": None, "rule_overrides": {},
+        "arm_reference_price": None, "arm_floor_price": None, "arm_reference_type": None,
         "tranches": ([{"qty": qty, "price": start_price, "bought_date": first_day,
                        "source": "START_INVESTED"}] if qty else []),
     }
@@ -143,7 +143,6 @@ def _execute(symbol, rules, candles, initial_capital, start_price, regime,
             rec["morning_open_date"] = day
             rec["swing_high"] = float(bar["high"])
             rec["swing_high_date"] = day
-            rec["dip_buy_done"] = False
             current_day = day
         # Fill pending signal at this bar's open +/- slippage.
         if pending is not None:
@@ -162,10 +161,9 @@ def _execute(symbol, rules, candles, initial_capital, start_price, regime,
                 cancelled = "qty exceeds holding"
             elif act.action == "BUY":
                 cost = fill * act.quantity + estimate_cnc_charges("BUY", fill, act.quantity, True)
-                invested = float(rec.get("avg_entry_price") or 0) * int(rec["quantity"]) if act.is_dip_add else 0.0
                 if cost > cash + 1e-6:
                     cancelled = "insufficient cash at fill"
-                elif invested + fill * act.quantity > max_cap + 1e-6:
+                elif fill * act.quantity > max_cap + 1e-6:
                     cancelled = "Rs60k cap at fill"
             if cancelled:
                 trades.append({"t": i, "side": "CANCELLED", "price": fill, "qty": act.quantity,
@@ -188,6 +186,7 @@ def _execute(symbol, rules, candles, initial_capital, start_price, regime,
                                "is_emergency_sl": act.is_emergency_sl})
                 rec.update(act.updates)
                 rec["sold_price"] = fill if act.state_after == "DOWNRUN_WAITING" else None
+                rec["trough_price"] = fill if act.state_after == "DOWNRUN_WAITING" else None
                 rec["proceeds_capital"] = net if act.state_after == "DOWNRUN_WAITING" else 0.0
                 rec["quantity"] = 0
                 rec["tranches"] = []
@@ -203,16 +202,14 @@ def _execute(symbol, rules, candles, initial_capital, start_price, regime,
                     extra_total += extra
                     cycles += 1
                     pending_sold_qty = 0
-                trades.append({"t": i, "side": "REBUY" if act.is_rebuy else
-                               ("DIP_ADD" if act.is_dip_add else "BUY"),
+                trades.append({"t": i, "side": "REBUY" if act.is_rebuy else "BUY",
                                "price": fill, "qty": act.quantity, "extra_shares": extra,
                                "reason": act.reason, "charges": charges, "net_value": cost})
-                held = int(rec["quantity"]) if act.is_dip_add else 0
                 rec.update(act.updates)
-                rec["quantity"] = held + act.quantity
-                rec["avg_entry_price"] = rec["avg_entry_price"] if act.is_dip_add else fill
-                rec["cost_basis_price"] = fill if not act.is_dip_add else rec.get("cost_basis_price")
-                rec["bought_date"] = rec.get("bought_date") if act.is_dip_add else day
+                rec["quantity"] = act.quantity
+                rec["avg_entry_price"] = fill
+                rec["cost_basis_price"] = fill
+                rec["bought_date"] = day
                 rec["proceeds_capital"] = 0.0
         ltp = float(bar["close"])
         rec["ltp"] = ltp

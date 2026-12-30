@@ -96,6 +96,7 @@ class SymbolAddReq(BaseModel):
     avg_entry_price: Optional[float] = Field(default=None, gt=0)
     bought_date: Optional[str] = Field(default=None, max_length=10)
     exchange: str = Field(default="NSE", max_length=3)
+    enabled: bool = True  # False = add paused (frozen, non-signalling)
 
 
 class SymbolOverrideReq(BaseModel):
@@ -206,7 +207,7 @@ async def add_symbol(req: SymbolAddReq) -> Dict[str, Any]:
     try:
         rec = await asyncio.to_thread(engine.add_symbol, req.symbol, req.source, req.price,
                                       req.sector, req.quantity, req.avg_entry_price,
-                                      req.bought_date, req.exchange)
+                                      req.bought_date, req.exchange, req.enabled)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
     await engine.broadcast()
@@ -284,34 +285,27 @@ async def run_scenario(req: ScenarioReq) -> Dict[str, Any]:
                             detail="Simulator scenarios only run on DEMO symbols (enable BOT_DEMO_SEED).")
     today_str = now_ist().strftime("%Y-%m-%d")
     week_ago_str = (now_ist() - timedelta(days=7)).strftime("%Y-%m-%d")
-    if req.scenario in ("dip_entry", "dip_rebound_buy"):
-        sym = db.upsert_symbol({"symbol": sym["symbol"], "state": "IDLE_CASH", "quantity": 0,
-                                "avg_entry_price": None, "anchor_buy_price": float(sym["prev_close"]),
-                                "anchor_date": today_str, "anchor_source": "MANUAL",
-                                "peak_price": None, "arm_date": None, "trough_price": None,
-                                "dip_trough_price": None, "dip_arm_date": None, "rebuy_mode": None,
-                                "dip_buy_done": False, "dip_buy_done_date": None,
-                                "morning_open_date": today_str, "ltp": sym["prev_close"]})
-        anchor = float(sym["prev_close"])
-    elif req.scenario == "morning_open_selloff":
+    if req.scenario in ("fall_sell_buyback", "morning_open_selloff"):
         base_open = float(sym["ltp"])
         sym = db.upsert_symbol({"symbol": sym["symbol"], "state": "HOLDING",
                                 "quantity": max(int(sym["quantity"]), 20),
                                 "initial_cycle_qty": max(int(sym["quantity"]), 20),
                                 "avg_entry_price": base_open, "cost_basis_price": base_open,
                                 "last_buy_price": base_open, "morning_open": base_open,
-                                "morning_open_date": today_str, "bought_date": today_str,
-                                "peak_price": None, "trough_price": None, "dip_trough_price": None,
-                                "rebuy_mode": None, "dip_buy_done": False})
+                                "morning_open_date": today_str, "bought_date": week_ago_str,
+                                "peak_price": None, "trough_price": None,
+                                "rebuy_mode": None, "enabled": True})
         anchor = base_open
-    elif req.scenario == "multiday_blocked":
+    elif req.scenario == "old_holding_plus5":
         base_entry = float(sym["avg_entry_price"] or sym["ltp"])
         sym = db.upsert_symbol({"symbol": sym["symbol"], "state": "HOLDING",
                                 "quantity": max(int(sym["quantity"]), 20),
                                 "avg_entry_price": base_entry, "cost_basis_price": base_entry,
                                 "last_buy_price": base_entry, "bought_date": week_ago_str,
-                                "morning_open_date": today_str,
-                                "peak_price": None, "trough_price": None, "dip_buy_done": False})
+                                "prev_close": base_entry,
+                                "prev_close_date": week_ago_str,
+                                "morning_open": base_entry, "morning_open_date": today_str,
+                                "peak_price": None, "trough_price": None, "enabled": True})
         anchor = base_entry
     else:
         base_entry = float(sym["avg_entry_price"] or sym["ltp"])
@@ -319,10 +313,11 @@ async def run_scenario(req: ScenarioReq) -> Dict[str, Any]:
                                 "quantity": max(int(sym["quantity"]), 20),
                                 "initial_cycle_qty": max(int(sym["quantity"]), 20),
                                 "avg_entry_price": base_entry, "cost_basis_price": base_entry,
-                                "last_buy_price": base_entry, "bought_date": today_str,
-                                "morning_open_date": today_str,
+                                "last_buy_price": base_entry, "bought_date": week_ago_str,
+                                "prev_close": base_entry, "prev_close_date": week_ago_str,
+                                "morning_open": base_entry, "morning_open_date": today_str,
                                 "peak_price": None, "arm_date": None, "trough_price": None,
-                                "dip_buy_done": False})
+                                "enabled": True})
         anchor = base_entry
     label = engine.paper.queue_scenario(sym["symbol"], req.scenario, float(sym["ltp"]), anchor)
     db.log_event("INFO", "SIMULATOR", sym["symbol"], f"Scenario queued: {label}")

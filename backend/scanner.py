@@ -71,7 +71,7 @@ def scan_candidates(existing_symbols: List[str], max_results: int = 4,
             "morning_open": morning_open, "morning_open_date": today,
             "swing_high": max(morning_open, ltp), "ltp": ltp,
             "change_pct": change_pct, "volume_ratio": vol_ratio,
-            "tag": "MORNING DIP" if change_pct <= -4.0 else ("WATCH DIP" if change_pct < 0 else "MOMENTUM"),
+            "tag": "GAP DOWN (watch only)" if change_pct <= -4.0 else ("DOWN (watch only)" if change_pct < 0 else "MOMENTUM (watch only)"),
             "quote_ts": ts, "source": q.get("source", "LIVE_QUOTE"),
         })
     out.sort(key=lambda x: (0 if x["change_pct"] <= -4.0 else 1,

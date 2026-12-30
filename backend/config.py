@@ -78,53 +78,44 @@ GROWW_CONFIG = {
 }
 
 DEFAULT_RULES: Dict[str, Any] = {
-    # Core custom strategy parameters (Morning Peak-Trail & Dip-Rebound Compounder)
-    # BOTH +5% and -4% are measured strictly from the price you BOUGHT the stock (avg_entry_price),
-    # NOT % change in a single trading day.
-    "profit_arm_pct": 5.0,            # Cross +5% above avg_entry_price to arm uprun peak tracker
-    "trail_exit_drop_pct": 2.0,       # Sell only when drop from peak is STRICTLY > 2.0%
-    "sell_if_below_profit_arm": True, # Also SELL IMMEDIATELY if price falls strictly below +5% arm price
-    "rebound_buy_pct": 1.5,           # After sell, wait for >= +1.5% upward rally from trough
-    "require_lower_than_sell": True,  # ONLY re-buy if current price < sold_price
+    # Sunand's rules (confirmed 2026-12-30). Trading rules apply ONLY to
+    # stocks he owns (holdings + buy-back state after a rule sale).
+    # Watchlist/scanner/unowned symbols are updates/alerts only — never
+    # bought, sold, or put up for approval. There is NO dip-buy rule.
+    #
+    # +5% peak-trail (owned, bought any day — bought date never gates):
+    # arm when the day change is >= +5% vs previous close OR >= +5% vs
+    # today's open (either reference; missing/stale reference = no arm).
+    "profit_arm_pct": 5.0,            # Day change >= +5% vs prev close OR open arms peak tracker
+    "trail_exit_drop_pct": 2.0,       # Sell 100% (approval) when drop from peak is STRICTLY > 2.0%
+    "sell_if_below_profit_arm": True, # Also sell (approval) if price falls below the +5% arming floor
+    "rebound_buy_pct": 1.5,           # Peak-trail re-buy: >= +1.5% rebound from trough, below sold price, approval
+    "require_lower_than_sell": True,  # Peak-trail re-buy ONLY if current price < sold_price
     "require_net_profit_rebuy": False,# Optional extra buffer to cover delivery charges on re-buy
-    "dip_buy_pct": 4.0,               # Legacy alias kept in sync with dip_arm_pct
-    "dip_arm_pct": 4.0,               # Rule A: dip must cross -4% before arming rebound tracker (do NOT buy yet!)
-    "dip_rebound_buy_pct": 2.0,       # Rule A: after -4% dip, uprally must cross > +2.0% from trough to buy
-    "dip_window_start": "09:00",      # Rule A: strictly allowed between 09:00 AM and 10:00 AM IST
-    "dip_window_end": "10:00",
-    "dip_reference": "buy_price",     # 'buy_price' (avg_entry_price / anchor) | 'prev_close' | 'morning_open'
-    "allow_dip_add_on_holding": True, # When HOLDING dips -4% below avg_entry_price, wait for >+2% rebound (once)
 
-    # Rule B: Morning opening sell-off protection on OWNED stocks before 10:00 AM IST
-    "enable_morning_open_dip_sell": True,     # Sell 100% if owned stock dips >= 2% from day's opening price before 10 AM
-    "morning_open_dip_sell_pct": 2.0,         # -2.0% dip from morning_open
-    "morning_selloff_window_start": "09:00",  # Active 09:00 AM – 10:00 AM IST
-    "morning_selloff_window_end": "10:00",
-    "morning_rebuy_rebound_pct": 2.0,         # OR Gate 1: resurge STRICTLY > +2.0% from trough AND < sold_price
-    "morning_rebuy_inr_discount": 5.0,        # OR Gate 2: price <= sold_price - max(Rs 5.00, 0.4% of sold_price)
-    "morning_rebuy_charge_safe": True,        # Enable max(Rs 5.00, min_discount_pct% of sold_price) floor
-    "morning_rebuy_min_discount_pct": 0.4,    # 0.4% of sold_price minimum discount (beats CNC round-trip charges)
+    # Fall sell-buyback (owned): sell 100% at <= -2% vs today's open, any
+    # time in session. 09:15-10:00 IST executes automatically with NO
+    # approval (hardcoded window, not rule-configurable); after 10:00 the
+    # same sell/buy-back needs manual approval. Buy back with net sale
+    # proceeds (max whole shares, Rs60k cap) when price rises >= 1% from
+    # the trough OR recovers to the sold price, whichever first. An
+    # unfilled buy-back carries to the next day(s); trough/proceeds persist.
+    "enable_fall_sell_buyback": True,
+    "fall_sell_from_open_pct": 2.0,   # Sell 100% at <= -2.0% vs today's opening price
+    "fall_rebuy_rebound_pct": 1.0,    # Buy back after >= +1.0% rise from trough (or at sold price)
 
-    "emergency_sl_pct": 10.0,         # Hard emergency stop-loss (-10% from avg_entry_price)
-    "require_same_day_move": True,    # Only act on +5% / -4% if achieved in a SINGLE trading day (bought_date == today)
-    "apply_same_day_to_emergency_sl": False,  # Keep -10% emergency SL active across days for capital protection
-    "require_manual_approval": True,  # ALWAYS ask for explicit user approval BEFORE executing any buy or sell
-    "require_indicator_confirm_dip": False,  # Require indicator support on dip buy
+    "emergency_sl_pct": 10.0,         # Hard emergency stop-loss (-10% vs avg_entry_price), approval required
+    "require_manual_approval": True,  # Approval for every buy/sell EXCEPT fall sell-buyback 09:15-10:00 IST
     "require_indicator_confirm_rebuy": False,# Require indicator support on rebound rebuy
 
-    # Smart risk-based sizing (CNC 1x cash, conviction-scaled)
-    "base_order_capital": 0.0,        # Base allocation per initial dip entry (INR)
+    # Risk caps (CNC 1x cash)
+    "base_order_capital": 0.0,        # No fresh-capital buys (watchlist never trades anyway)
     "max_capital_per_stock": 60000.0, # Hard cap per stock (INR)
-    "use_conviction_sizing": True,    # Scale 0.5x–1.5x of base capital by indicator conviction
-    "min_conviction_to_buy": 35,      # Skip initial dip buys below this score if enabled
-    "max_open_positions": 8,
+    "use_conviction_sizing": True,    # Legacy sizing knob; no fresh-buy path uses it
+    "min_conviction_to_buy": 35,      # Legacy conviction floor; proceeds re-buys are rule-driven
+    "max_open_positions": 8,          # New-position cap; never blocks sells/buy-backs of existing holdings
     "limit_protection_pct": 0.35,     # Market-price-protection buffer for LIMIT orders (SEBI 2026)
 
-    # Market timing window (IST)
-    "morning_window_only": _env_bool("ENABLE_MORNING_WINDOW_ONLY", True),
-    "morning_start": os.getenv("MORNING_WINDOW_START", "09:00"),
-    "morning_end": os.getenv("MORNING_WINDOW_END", "10:00"),
-    "enforce_morning_on_exits": False,# Protect profits/SL across entire NSE session by default
     "include_delivery_charges": True, # Estimate Groww CNC brokerage/STT/DP charges
 
     # Scanner & global controls
@@ -160,6 +151,17 @@ def is_in_nse_hours(dt: datetime | None = None) -> bool:
     if not is_trading_day(dt):
         return False
     return time(9, 15) <= dt.time() <= time(15, 30)
+
+
+# Fall sell-buyback auto-execution window (IST). HARDCODED on purpose:
+# no rule update, NL command, or stored DB value can widen it.
+AUTO_FALL_START = time(9, 15)
+AUTO_FALL_END = time(10, 0)  # exclusive: at/after 10:00 approval is required
+
+
+def is_auto_fall_window(dt: datetime | None = None) -> bool:
+    dt = dt or now_ist()
+    return is_trading_day(dt) and AUTO_FALL_START <= dt.time() < AUTO_FALL_END
 
 
 def is_in_morning_window(start_str: str, end_str: str, dt: datetime | None = None) -> bool:

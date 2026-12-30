@@ -109,17 +109,9 @@ def parse_natural_rule(text: str, tracked_symbols: List[str]) -> Dict[str, Any]:
             target_bucket["rebound_buy_pct"] = val
             notes.append(f"Re-buy after +{val:.2f}% upward rally from trough ({scope_label})")
 
-    # 6. Initial dip buy (-4%)
-    m = re.search(
-        r"(?:buy\s*(?:on|at|when).*?(?:dip|drop|fall)|initial\s*dip|dip\s*buy|dip\s*of)\s*(?:at|of|by)?\s*-?(\d+(?:\.\d+)?)\s*%",
-        lower,
-    )
-    if m and "trail" not in m.group(0) and "peak" not in lower[max(0, m.start() - 12):m.end() + 12]:
-        val = float(m.group(1))
-        if 0.5 <= val <= 30:
-            target_bucket["dip_buy_pct"] = val
-            target_bucket["dip_arm_pct"] = val
-            notes.append(f"Initial dip-buy threshold at -{val:.2f}% ({scope_label})")
+    # 6. Dip-buy was removed completely (2026-12-30): never parse it back in.
+    if any(p in lower for p in ("dip buy", "buy the dip", "buy on dip", "dip add")):
+        notes.append("Dip-buy rule is removed and cannot be re-enabled by rule text. No change made.")
 
     # 7. Emergency stop-loss (-10%)
     m = re.search(
@@ -163,22 +155,12 @@ def parse_natural_rule(text: str, tracked_symbols: List[str]) -> Dict[str, Any]:
         target_bucket["require_net_profit_rebuy"] = True
         notes.append("Require re-buy discount to cover CNC delivery charges")
 
-    # 10. Morning window HH:MM - HH:MM
-    m = re.search(r"(\d{1,2}:\d{2})\s*(?:am|pm)?\s*(?:to|and|-|–)\s*(\d{1,2}:\d{2})", lower)
-    if m:
-        s_raw, e_raw = m.group(1), m.group(2)
-        sh, sm = map(int, s_raw.split(":"))
-        eh, em = map(int, e_raw.split(":"))
-        if 0 <= sh <= 23 and 0 <= sm <= 59 and 0 <= eh <= 23 and 0 <= em <= 59:
-            for _k in ("morning_start", "dip_window_start", "morning_selloff_window_start"):
-                global_updates[_k] = f"{sh:02d}:{sm:02d}"
-            for _k in ("morning_end", "dip_window_end", "morning_selloff_window_end"):
-                global_updates[_k] = f"{eh:02d}:{em:02d}"
-            notes.append(f"Morning trading window set to {sh:02d}:{sm:02d}–{eh:02d}:{em:02d} IST")
-
-    if "all day" in lower or "full market" in lower:
-        notes.append("Morning windows stay as configured; exits already run all session. "
-                     "Widen the window explicitly if intended (needs confirm).")
+    # 10. Auto window is hardcoded 09:15-10:00 IST for the fall rule only;
+    # rule text can never widen auto-approval.
+    if re.search(r"\d{1,2}:\d{2}\s*(?:am|pm)?\s*(?:to|and|-|–)\s*\d{1,2}:\d{2}", lower) \
+            or "all day" in lower or "full market" in lower:
+        notes.append("Auto-execution window is fixed 09:15-10:00 IST (fall sell-buyback only) "
+                     "and cannot be widened. No change made.")
 
     # 11. Scanner & Indicator confirmation toggles
     if "disable scanner" in lower or "turn off scanner" in lower:
@@ -196,46 +178,23 @@ def parse_natural_rule(text: str, tracked_symbols: List[str]) -> Dict[str, Any]:
         notes.append("Enabled conviction-scaled risk sizing (0.5x–1.5x CNC cash)")
 
     if "confirm" in lower and "indicator" in lower:
-        if "dip" in lower:
-            target_bucket["require_indicator_confirm_dip"] = True
-            notes.append("Require indicator confirmation on -4% dip entries")
         if "rebuy" in lower or "re-buy" in lower or "rebound" in lower:
             target_bucket["require_indicator_confirm_rebuy"] = True
             notes.append("Require indicator confirmation on +1.5% re-buys")
 
     if "disable indicator confirm" in lower or "no indicator confirm" in lower:
-        target_bucket["require_indicator_confirm_dip"] = False
         target_bucket["require_indicator_confirm_rebuy"] = False
         notes.append("Disabled mandatory indicator confirmation gate")
 
-    # 12. Dip reference mode (default = bought price!)
-    if any(p in lower for p in ("from buy", "bought price", "buy price", "entry price", "avg entry", "my price")):
-        target_bucket["dip_reference"] = "buy_price"
-        notes.append("Measure +5% / -4% strictly from your bought price (avg entry)")
-    elif "morning open" in lower or "opening price" in lower:
-        target_bucket["dip_reference"] = "morning_open"
-        notes.append("Measure unowned dip against morning open price")
-    elif "prev close" in lower or "previous close" in lower:
-        target_bucket["dip_reference"] = "prev_close"
-        notes.append("Measure unowned dip against previous close")
-    elif "swing high" in lower:
-        target_bucket["dip_reference"] = "swing_high"
-        notes.append("Measure unowned dip against recent swing high")
+    # 12. References are fixed: +5% vs prev close OR open; fall vs open.
+    if any(p in lower for p in ("prev close", "previous close", "opening price", "morning open")):
+        notes.append("References are fixed: +5% day change vs previous close or today's open; "
+                     "fall sell vs today's open. No change made.")
 
-    if "disable dip add" in lower or "no dip add" in lower:
-        target_bucket["allow_dip_add_on_holding"] = False
-        notes.append("Disabled -4% dip buy on already held stocks")
-    elif "enable dip add" in lower or "buy dip on holding" in lower:
-        target_bucket["allow_dip_add_on_holding"] = True
-        notes.append("Enabled one-time -4% dip buy below bought price")
-
-    # 13. Same-day move rule & manual approval gate
-    if any(p in lower for p in ("single day", "same day", "same-day", "1 day")):
-        target_bucket["require_same_day_move"] = True
-        notes.append("Require +5% / -4% move to occur within a SINGLE day (bought today)")
-    elif any(p in lower for p in ("multi day", "multi-day", "allow multiday", "any day")):
-        target_bucket["require_same_day_move"] = False
-        notes.append("Allow multi-day +5% / -4% moves")
+    # 13. Bought date never gates the +5% day-change rule.
+    if any(p in lower for p in ("single day", "same day", "same-day", "multi day", "multi-day", "any day")):
+        notes.append("+5% is a day-change rule (vs prev close/open); bought date does not gate it. "
+                     "No change made.")
 
     negated_auto = any(p in lower for p in (
         "do not auto", "don't auto", "dont auto", "never auto", "no auto",
@@ -243,9 +202,9 @@ def parse_natural_rule(text: str, tracked_symbols: List[str]) -> Dict[str, Any]:
         "keep approval", "keep manual", "always ask", "always confirm"))
     if negated_auto or any(p in lower for p in ("ask approval", "manual approval", "my approval", "confirm before")):
         global_updates["require_manual_approval"] = True
-        notes.append("Require manual approval before every buy and sell (hard invariant)")
+        notes.append("Manual approval stays on (only fall sell-buyback 09:15-10:00 IST is automatic)")
     elif any(p in lower for p in ("auto execute", "disable approval", "no approval", "without approval")):
-        notes.append("Manual approval cannot be disabled — it is a hard invariant. No change made.")
+        notes.append("Approval cannot be widened beyond fall sell-buyback 09:15-10:00 IST. No change made.")
 
     if any(p in lower for p in ("disable floor", "no floor", "turn off floor")):
         target_bucket["sell_if_below_profit_arm"] = False
@@ -254,56 +213,31 @@ def parse_natural_rule(text: str, tracked_symbols: List[str]) -> Dict[str, Any]:
         target_bucket["sell_if_below_profit_arm"] = True
         notes.append("Enabled immediate SELL if trailing price falls strictly below +5% arm floor")
 
-    # 14. Rule A: dip arm % + uprally % + 09:00-10:00 window
-    m = re.search(r"dip\s*(?:arm|cross(?:es|ed)?)?\s*-?(\d+(?:\.\d+)?)\s*%", lower)
-    if m and "open" not in lower[max(0, m.start() - 10):m.end() + 10]:
-        val = float(m.group(1))
-        if 0.5 <= val <= 30:
-            target_bucket["dip_arm_pct"] = val
-            target_bucket["dip_buy_pct"] = val
-            notes.append(f"Rule A: arm dip tracker at -{val:.1f}%")
-    m = re.search(r"(?:uprally|up\s*rally|dip\s*rebound)\s*(?:cross(?:es)?|>|of)?\s*\+?(\d+(?:\.\d+)?)\s*%", lower)
-    if m:
-        val = float(m.group(1))
-        if 0.2 <= val <= 20:
-            target_bucket["dip_rebound_buy_pct"] = val
-            notes.append(f"Rule A: buy dip only after > +{val:.1f}% uprally")
-
-    # 15. Rule B: morning opening sell-off & Rs INR discount re-buy
-    m = re.search(r"(?:open(?:ing)?\s*(?:price)?\s*(?:dip|sell|drop)|from\s*open)\s*(?:at|of|by)?\s*-?(\d+(?:\.\d+)?)\s*%", lower)
+    # 14. Fall sell-buyback: -X% vs open sell; +Y% trough rebound buy-back.
+    m = re.search(r"(?:fall|open(?:ing)?\s*(?:price)?\s*(?:sell|drop|fall)|from\s*open|below\s*open)\s*(?:at|of|by)?\s*-?(\d+(?:\.\d+)?)\s*%", lower)
     if m:
         val = float(m.group(1))
         if 0.2 <= val <= 15:
-            target_bucket["morning_open_dip_sell_pct"] = val
-            target_bucket["enable_morning_open_dip_sell"] = True
-            notes.append(f"Rule B: sell owned stock at -{val:.1f}% below opening price before 10:00 AM")
-    m = re.search(r"(\d+(?:\.\d+)?)\s*(?:inr|rs\.?|rupees?)\s*(?:less|below|discount)", lower)
+            target_bucket["fall_sell_from_open_pct"] = val
+            notes.append(f"Fall rule: sell owned stock at -{val:.1f}% vs opening price "
+                         f"(auto 09:15-10:00, approval after) ({scope_label})")
+    m = re.search(r"(?:fall\s*(?:re[\s-]?buy|buy[\s-]?back)|buy[\s-]?back[^\d]{0,25})\+?(\d+(?:\.\d+)?)\s*%", lower)
     if m:
         val = float(m.group(1))
-        if 0.5 <= val <= 500:
-            target_bucket["morning_rebuy_inr_discount"] = val
-            notes.append(f"Rule B: OR re-buy when price <= sold price - ₹{val:.2f}")
+        if 0.2 <= val <= 20:
+            target_bucket["fall_rebuy_rebound_pct"] = val
+            notes.append(f"Fall buy-back after +{val:.1f}% rise from trough ({scope_label})")
+    if any(p in lower for p in ("disable fall", "turn off fall", "disable open sell")):
+        target_bucket["enable_fall_sell_buyback"] = False
+        notes.append("Disabled fall sell-buyback rule")
+    elif any(p in lower for p in ("enable fall", "enable open sell")):
+        target_bucket["enable_fall_sell_buyback"] = True
+        notes.append("Enabled fall sell-buyback rule")
 
-    if "disable open sell" in lower or "turn off open sell" in lower:
-        target_bucket["enable_morning_open_dip_sell"] = False
-        notes.append("Disabled Rule B morning open -2% sell-off exit")
-    elif "enable open sell" in lower:
-        target_bucket["enable_morning_open_dip_sell"] = True
-        notes.append("Enabled Rule B morning open -2% sell-off exit")
-
-    if "disable charge safe" in lower or "turn off charge safe" in lower:
-        target_bucket["morning_rebuy_charge_safe"] = False
-        notes.append("Disabled charge-safe discount guard on Rule B re-buy")
-    elif "charge safe" in lower or "cover charges" in lower:
-        target_bucket["morning_rebuy_charge_safe"] = True
-        notes.append("Enabled charge-safe discount guard on Rule B re-buy")
-
-    weakening_keys = {"require_same_day_move", "sell_if_below_profit_arm",
-                      "enable_morning_open_dip_sell", "morning_rebuy_charge_safe",
-                      "allow_dip_add_on_holding", "enable_dynamic_scanner"}
+    weakening_keys = {"sell_if_below_profit_arm", "enable_fall_sell_buyback",
+                      "enable_dynamic_scanner"}
     weakening = any(
-        (k in weakening_keys and v is False and k != "allow_dip_add_on_holding")
-        or (k == "allow_dip_add_on_holding" and v is True)
+        (k in weakening_keys and v is False)
         or (k == "enable_dynamic_scanner" and v is True)
         or k in ("base_order_capital", "max_capital_per_stock", "emergency_sl_pct",
                  "profit_arm_pct", "trail_exit_drop_pct")
@@ -321,5 +255,5 @@ def parse_natural_rule(text: str, tracked_symbols: List[str]) -> Dict[str, Any]:
         "global_updates": global_updates,
         "symbol_updates": symbol_updates,
         "actions": actions,
-        "summary": "; ".join(notes) if notes else "Could not parse a rule change. Try e.g. 'Arm at +6%, sell on >2.5% dip, rebuy after +1.5% rebound below sell price'.",
+        "summary": "; ".join(notes) if notes else "Could not parse a rule change. Try e.g. 'Arm at +6%, sell on >2.5% drop from peak, rebuy after +1.5% rebound below sell price'.",
     }
