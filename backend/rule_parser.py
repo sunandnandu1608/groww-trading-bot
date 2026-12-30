@@ -109,7 +109,7 @@ def parse_natural_rule(text: str, tracked_symbols: List[str]) -> Dict[str, Any]:
             target_bucket["rebound_buy_pct"] = val
             notes.append(f"Re-buy after +{val:.2f}% upward rally from trough ({scope_label})")
 
-    # 6. Initial dip buy (-5%)
+    # 6. Initial dip buy (-4%)
     m = re.search(
         r"(?:buy\s*(?:on|at|when).*?(?:dip|drop|fall)|initial\s*dip|dip\s*buy|dip\s*of)\s*(?:at|of|by)?\s*-?(\d+(?:\.\d+)?)\s*%",
         lower,
@@ -118,6 +118,7 @@ def parse_natural_rule(text: str, tracked_symbols: List[str]) -> Dict[str, Any]:
         val = float(m.group(1))
         if 0.5 <= val <= 30:
             target_bucket["dip_buy_pct"] = val
+            target_bucket["dip_arm_pct"] = val
             notes.append(f"Initial dip-buy threshold at -{val:.2f}% ({scope_label})")
 
     # 7. Emergency stop-loss (-10%)
@@ -138,7 +139,7 @@ def parse_natural_rule(text: str, tracked_symbols: List[str]) -> Dict[str, Any]:
     )
     if m:
         amt = float(m.group(1).replace(",", "")) * (1000.0 if m.group(2) else 1.0)
-        if amt >= 1000:
+        if 0 <= amt <= 60000:
             target_bucket["max_capital_per_stock"] = amt
             notes.append(f"Max capital per stock ₹{amt:,.0f} ({scope_label})")
 
@@ -148,7 +149,7 @@ def parse_natural_rule(text: str, tracked_symbols: List[str]) -> Dict[str, Any]:
     )
     if m and "max_capital_per_stock" not in target_bucket:
         amt = float(m.group(1).replace(",", "")) * (1000.0 if m.group(2) else 1.0)
-        if 1000 <= amt <= 5000000:
+        if 0 <= amt <= 60000:
             target_bucket["base_order_capital"] = amt
             notes.append(f"Base order capital ₹{amt:,.0f} ({scope_label})")
 
@@ -169,14 +170,15 @@ def parse_natural_rule(text: str, tracked_symbols: List[str]) -> Dict[str, Any]:
         sh, sm = map(int, s_raw.split(":"))
         eh, em = map(int, e_raw.split(":"))
         if 0 <= sh <= 23 and 0 <= sm <= 59 and 0 <= eh <= 23 and 0 <= em <= 59:
-            global_updates["morning_window_only"] = True
-            global_updates["morning_start"] = f"{sh:02d}:{sm:02d}"
-            global_updates["morning_end"] = f"{eh:02d}:{em:02d}"
+            for _k in ("morning_start", "dip_window_start", "morning_selloff_window_start"):
+                global_updates[_k] = f"{sh:02d}:{sm:02d}"
+            for _k in ("morning_end", "dip_window_end", "morning_selloff_window_end"):
+                global_updates[_k] = f"{eh:02d}:{em:02d}"
             notes.append(f"Morning trading window set to {sh:02d}:{sm:02d}–{eh:02d}:{em:02d} IST")
 
     if "all day" in lower or "full market" in lower:
-        global_updates["morning_window_only"] = False
-        notes.append("Disabled morning-only restriction (trade full NSE session 09:15–15:30 IST)")
+        notes.append("Morning windows stay as configured; exits already run all session. "
+                     "Widen the window explicitly if intended (needs confirm).")
 
     # 11. Scanner & Indicator confirmation toggles
     if "disable scanner" in lower or "turn off scanner" in lower:
@@ -196,7 +198,7 @@ def parse_natural_rule(text: str, tracked_symbols: List[str]) -> Dict[str, Any]:
     if "confirm" in lower and "indicator" in lower:
         if "dip" in lower:
             target_bucket["require_indicator_confirm_dip"] = True
-            notes.append("Require indicator confirmation on -5% dip entries")
+            notes.append("Require indicator confirmation on -4% dip entries")
         if "rebuy" in lower or "re-buy" in lower or "rebound" in lower:
             target_bucket["require_indicator_confirm_rebuy"] = True
             notes.append("Require indicator confirmation on +1.5% re-buys")
@@ -209,7 +211,7 @@ def parse_natural_rule(text: str, tracked_symbols: List[str]) -> Dict[str, Any]:
     # 12. Dip reference mode (default = bought price!)
     if any(p in lower for p in ("from buy", "bought price", "buy price", "entry price", "avg entry", "my price")):
         target_bucket["dip_reference"] = "buy_price"
-        notes.append("Measure +5% / -5% strictly from your bought price (avg entry)")
+        notes.append("Measure +5% / -4% strictly from your bought price (avg entry)")
     elif "morning open" in lower or "opening price" in lower:
         target_bucket["dip_reference"] = "morning_open"
         notes.append("Measure unowned dip against morning open price")
@@ -222,25 +224,28 @@ def parse_natural_rule(text: str, tracked_symbols: List[str]) -> Dict[str, Any]:
 
     if "disable dip add" in lower or "no dip add" in lower:
         target_bucket["allow_dip_add_on_holding"] = False
-        notes.append("Disabled -5% dip buy on already held stocks")
+        notes.append("Disabled -4% dip buy on already held stocks")
     elif "enable dip add" in lower or "buy dip on holding" in lower:
         target_bucket["allow_dip_add_on_holding"] = True
-        notes.append("Enabled one-time -5% dip buy below bought price")
+        notes.append("Enabled one-time -4% dip buy below bought price")
 
     # 13. Same-day move rule & manual approval gate
     if any(p in lower for p in ("single day", "same day", "same-day", "1 day")):
         target_bucket["require_same_day_move"] = True
-        notes.append("Require +5% / -5% move to occur within a SINGLE day (bought today)")
+        notes.append("Require +5% / -4% move to occur within a SINGLE day (bought today)")
     elif any(p in lower for p in ("multi day", "multi-day", "allow multiday", "any day")):
         target_bucket["require_same_day_move"] = False
-        notes.append("Allow multi-day +5% / -5% moves")
+        notes.append("Allow multi-day +5% / -4% moves")
 
-    if any(p in lower for p in ("ask approval", "manual approval", "my approval", "confirm before")):
+    negated_auto = any(p in lower for p in (
+        "do not auto", "don't auto", "dont auto", "never auto", "no auto",
+        "not auto", "do not disable approval", "don't disable approval",
+        "keep approval", "keep manual", "always ask", "always confirm"))
+    if negated_auto or any(p in lower for p in ("ask approval", "manual approval", "my approval", "confirm before")):
         global_updates["require_manual_approval"] = True
-        notes.append("Require manual approval before every buy and sell")
-    elif any(p in lower for p in ("auto execute", "disable approval", "no approval")):
-        global_updates["require_manual_approval"] = False
-        notes.append("Disabled manual approval gate (auto-execute orders)")
+        notes.append("Require manual approval before every buy and sell (hard invariant)")
+    elif any(p in lower for p in ("auto execute", "disable approval", "no approval", "without approval")):
+        notes.append("Manual approval cannot be disabled — it is a hard invariant. No change made.")
 
     if any(p in lower for p in ("disable floor", "no floor", "turn off floor")):
         target_bucket["sell_if_below_profit_arm"] = False
@@ -255,6 +260,7 @@ def parse_natural_rule(text: str, tracked_symbols: List[str]) -> Dict[str, Any]:
         val = float(m.group(1))
         if 0.5 <= val <= 30:
             target_bucket["dip_arm_pct"] = val
+            target_bucket["dip_buy_pct"] = val
             notes.append(f"Rule A: arm dip tracker at -{val:.1f}%")
     m = re.search(r"(?:uprally|up\s*rally|dip\s*rebound)\s*(?:cross(?:es)?|>|of)?\s*\+?(\d+(?:\.\d+)?)\s*%", lower)
     if m:
@@ -292,8 +298,23 @@ def parse_natural_rule(text: str, tracked_symbols: List[str]) -> Dict[str, Any]:
         target_bucket["morning_rebuy_charge_safe"] = True
         notes.append("Enabled charge-safe discount guard on Rule B re-buy")
 
-    understood = bool(global_updates or symbol_updates or actions)
+    weakening_keys = {"require_same_day_move", "sell_if_below_profit_arm",
+                      "enable_morning_open_dip_sell", "morning_rebuy_charge_safe",
+                      "allow_dip_add_on_holding", "enable_dynamic_scanner"}
+    weakening = any(
+        (k in weakening_keys and v is False and k != "allow_dip_add_on_holding")
+        or (k == "allow_dip_add_on_holding" and v is True)
+        or (k == "enable_dynamic_scanner" and v is True)
+        or k in ("base_order_capital", "max_capital_per_stock", "emergency_sl_pct",
+                 "profit_arm_pct", "trail_exit_drop_pct")
+        for k, v in {**global_updates, **symbol_updates}.items())
+    weakening = weakening or any(
+        a["type"] == "REMOVE_SYMBOL"
+        or (a["type"] in ("SET_PAUSED", "KILL_SWITCH") and not a["value"])
+        for a in actions)
+    understood = bool(global_updates or symbol_updates or actions or notes)
     return {
+        "weakening": weakening,
         "understood": understood,
         "raw_text": clean,
         "target_symbol": symbol,

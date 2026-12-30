@@ -2,15 +2,19 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from typing import Any, Dict, Optional
+from datetime import date, datetime, time
+from typing import Any, Dict, Optional, Tuple
 
-from backend.config import estimate_cnc_charges, is_in_morning_window, now_ist
+from backend.config import estimate_cnc_charges, is_in_morning_window, is_trading_day, now_ist
+from backend.validation import SYMBOL_FORBIDDEN, sanitize_stored_rules
+
+KNOWN_STATES = {"HOLDING", "UPRUN_TRAILING", "DOWNRUN_WAITING", "DIP_TRAILING", "IDLE_CASH", "STOPPED_COOLDOWN"}
 
 
 @dataclass
 class TradeAction:
-    action: str  # "HOLD" | "BUY" | "SELL" | "STATE_UPDATE"
-    side: Optional[str] = None  # "BUY" | "SELL"
+    action: str
+    side: Optional[str] = None
     quantity: int = 0
     price: float = 0.0
     reason: str = ""
@@ -23,41 +27,81 @@ class TradeAction:
     is_emergency_sl: bool = False
     estimated_charges: float = 0.0
     updates: Dict[str, Any] = field(default_factory=dict)
+    blocked_code: Optional[str] = None
+    reference_price: Optional[float] = None
+    alloc_cap: Optional[float] = None
+    signal_date: Optional[str] = None
 
 
 def effective_rules(global_rules: Dict[str, Any], symbol_record: Dict[str, Any]) -> Dict[str, Any]:
-    merged = dict(global_rules)
+    """Global rules are sanitized; per-symbol overrides are allowlisted and
+    tighten-only (never raise caps, disable protections, or touch approval)."""
+    merged = sanitize_stored_rules(global_rules)
     overrides = symbol_record.get("rule_overrides") or {}
-    merged.update(overrides)
+    if isinstance(overrides, dict):
+        for key, value in overrides.items():
+            if key in SYMBOL_FORBIDDEN or key not in merged:
+                continue
+            candidate = sanitize_stored_rules({**merged, key: value})
+            new = candidate[key]
+            old = merged[key]
+            # Tighten-only checks for the dangerous directions.
+            if key in ("emergency_sl_pct", "profit_arm_pct", "trail_exit_drop_pct",
+                       "dip_arm_pct", "dip_buy_pct", "morning_open_dip_sell_pct") and float(new) > float(old):
+                continue
+            if key in ("require_same_day_move", "sell_if_below_profit_arm",
+                       "enable_morning_open_dip_sell", "require_lower_than_sell",
+                       "morning_rebuy_charge_safe") and old is True and new is False:
+                continue
+            merged[key] = new
+    merged["require_manual_approval"] = True
+    merged["include_delivery_charges"] = True
     return merged
 
 
-def _reference_price(symbol_record: Dict[str, Any], rule_cfg: Dict[str, Any]) -> float:
-    """Reference price for unowned (IDLE_CASH / DIP_TRAILING) stocks."""
-    ref_mode = rule_cfg.get("dip_reference", "buy_price")
-    if ref_mode == "morning_open":
-        return float(symbol_record.get("morning_open") or symbol_record["prev_close"])
-    if ref_mode == "prev_close":
-        return float(symbol_record["prev_close"])
-    if ref_mode == "swing_high":
-        return float(symbol_record.get("swing_high") or symbol_record["prev_close"])
-    return float(
-        symbol_record.get("anchor_buy_price")
-        or symbol_record.get("last_buy_price")
-        or symbol_record["prev_close"]
-    )
+def _finite_pos(x: Any) -> Optional[float]:
+    try:
+        v = float(x)
+    except Exception:
+        return None
+    return v if math.isfinite(v) and v > 0 else None
 
 
-def _max_shares_for_proceeds(proceeds_capital: float, price: float, include_charges: bool) -> int:
-    """
-    Calculate the MAXIMUM whole number of CNC shares affordable with `proceeds_capital`
-    so that `qty * price + estimated_cnc_charges("BUY", price, qty) <= proceeds_capital`.
-    """
-    if proceeds_capital <= 0 or price <= 0:
+def _valid_date(s: Any) -> Optional[date]:
+    try:
+        return date.fromisoformat(str(s))
+    except Exception:
+        return None
+
+
+def _reference_price(rec: Dict[str, Any], cfg: Dict[str, Any], today: str) -> Optional[float]:
+    """Exactly the configured source, with date validity. No fallback chain."""
+    mode = cfg.get("dip_reference", "buy_price")
+    if mode == "morning_open":
+        if rec.get("morning_open_date") not in (None, today):
+            return None
+        return _finite_pos(rec.get("morning_open"))
+    if mode == "prev_close":
+        d = rec.get("prev_close_date")
+        if d is not None and str(d) >= today:
+            return None
+        return _finite_pos(rec.get("prev_close"))
+    if mode == "swing_high":
+        if rec.get("swing_high_date") not in (None, today):
+            return None
+        return _finite_pos(rec.get("swing_high"))
+    # buy_price: anchor with provenance; scanner anchors are valid today only.
+    if rec.get("anchor_source") == "SCANNER_PREV_CLOSE" and rec.get("anchor_date") != today:
+        return None
+    return _finite_pos(rec.get("anchor_buy_price"))
+
+
+def _max_shares_for_proceeds(proceeds_capital: float, price: float, include_charges: bool = True) -> int:
+    if not math.isfinite(proceeds_capital) or proceeds_capital <= 0 or price <= 0:
         return 0
     qty = int(math.floor(proceeds_capital / price))
     while qty > 0:
-        charges = estimate_cnc_charges("BUY", price, qty, include_charges)
+        charges = estimate_cnc_charges("BUY", price, qty, True)
         if qty * price + charges <= proceeds_capital + 1e-6:
             return qty
         qty -= 1
@@ -72,17 +116,27 @@ def charge_safe_rebuy_discount(
     min_discount_pct: float = 0.4,
     include_charges: bool = True,
 ) -> float:
-    """
-    Compute the effective INR discount below `sold_price` for Rule B OR Gate 2.
-    When `charge_safe=True`, enforces `max(base_inr_discount [Rs 5], min_discount_pct [0.4%] of sold_price)`:
-      - Rs 500 stock  -> max(Rs 5.00, Rs 2.00)  = Rs 5.00
-      - Rs 1,250 stock -> max(Rs 5.00, Rs 5.00) = Rs 5.00
-      - Rs 4,000 stock -> max(Rs 5.00, Rs 16.00) = Rs 16.00 (clears CNC round-trip + DP charges!)
-    """
-    if sold_price <= 0 or not charge_safe:
+    """max(Rs5, 0.4% of sold) floor, widened when actual round-trip charges
+    for this quantity require a larger discount to re-buy the same shares."""
+    if sold_price <= 0 or not math.isfinite(sold_price):
         return round(max(0.0, float(base_inr_discount)), 2)
-    pct_floor = sold_price * (max(0.0, float(min_discount_pct)) / 100.0)
-    return round(max(float(base_inr_discount), pct_floor), 2)
+    if not charge_safe:
+        return round(max(0.0, float(base_inr_discount)), 2)
+    floor = max(float(base_inr_discount), sold_price * max(0.0, float(min_discount_pct)) / 100.0)
+    discount = math.ceil(floor * 100.0 - 1e-9) / 100.0
+    if qty and qty > 0:
+        sell_charges = estimate_cnc_charges("SELL", sold_price, qty, True)
+        net_proceeds = qty * sold_price - sell_charges
+        # Smallest paise discount >= floor whose re-buy of qty shares fits net proceeds.
+        for _ in range(100000):
+            target = sold_price - discount
+            if target <= 0:
+                break
+            buy_charges = estimate_cnc_charges("BUY", target, qty, True)
+            if qty * target + buy_charges <= net_proceeds + 1e-6:
+                break
+            discount = round(discount + 0.01, 2)
+    return round(discount, 2)
 
 
 def evaluate_symbol(
@@ -95,658 +149,445 @@ def evaluate_symbol(
     bypass_time_window: bool = False,
     today_date: Optional[str] = None,
     current_hhmm: Optional[str] = None,
+    eval_dt: Optional[datetime] = None,
+    is_trading_day_flag: Optional[bool] = None,
+    daily_orders_remaining: Optional[int] = None,
+    daily_loss_kill_active: bool = False,
 ) -> TradeAction:
-    """
-    Evaluate one tick for the user's custom Morning Peak-Trail & Dip-Rebound Compounder.
+    """One tick of Sunand's rules. Priority for owned stocks:
+    emergency SL (-10%) > morning sell-off (Rule B) > peak-trail/+5% arm >
+    dip-add (Rule A). Buys are gated by session, window, same-day, price
+    ceiling, conviction >= min, caps/cash/positions, and upward crossing.
+    Signal `updates` are intended state; the engine recomputes post-trade
+    state from confirmed fills."""
+    rec = dict(symbol_record)
+    state = rec.get("state", "IDLE_CASH")
+    cfg = effective_rules(global_rules, rec)
 
-    RULES:
-      1. +5% arm / -4% dip-arm on owned stocks are measured from avg_entry_price (bought price),
-         strictly same-day when require_same_day_move=True.
-      2. UPRUN_TRAILING: hold while hovering; SELL 100% if drop from peak > 2.0%
-         OR immediately if price falls strictly below +5% arm price (sell_if_below_profit_arm=True).
-      3. Rule A — Dip-Buying Scenario (09:00 AM – 10:00 AM IST):
-         After dip crosses -4.0% (arms trough tracker — do NOT buy yet!), wait for upward rally
-         strictly > +2.0% from trough, then BUY (only between 09:00 and 10:00 AM IST).
-      4. Rule B — Morning Opening Sell-Off Protection (owned stocks before 10:00 AM IST):
-         If owned stock dips >= 2.0% from today's morning_open between 09:00 and 10:00 AM IST,
-         SELL 100% and enter DOWNRUN_WAITING (rebuy_mode="MORNING_SELLOFF").
-         Re-buy MAX whole shares affordable with previous sell proceeds when EITHER:
-           (OR 1) resurgence strictly > +2.0% from trough AND ltp < sold_price
-           (OR 2) ltp <= sold_price - Rs 5.00
-      5. Rule 3 (after Peak-Trail exit, rebuy_mode="PEAK_TRAIL"):
-         Re-buy MAX whole shares with previous sell proceeds when rebound >= +1.5% from trough
-         AND ltp < sold_price.
-      6. Manual approval gate is enforced in TradingEngine on EVERY BUY and SELL.
-    """
-    state = symbol_record.get("state", "IDLE_CASH")
-    if not symbol_record.get("enabled", True):
-        return TradeAction(action="HOLD", state_before=state, state_after=state, reason="Symbol paused")
-
-    cfg = effective_rules(global_rules, symbol_record)
-    profit_arm_pct = float(cfg.get("profit_arm_pct", 5.0))
-    trail_exit_drop_pct = float(cfg.get("trail_exit_drop_pct", 2.0))
-    sell_if_below_arm = bool(cfg.get("sell_if_below_profit_arm", True))
-    rebound_buy_pct = float(cfg.get("rebound_buy_pct", 1.5))
-    require_lower = bool(cfg.get("require_lower_than_sell", True))
-    require_net_profit = bool(cfg.get("require_net_profit_rebuy", False))
-
-    # Rule A params
-    dip_arm_pct = float(cfg.get("dip_arm_pct", cfg.get("dip_buy_pct", 4.0)))
-    dip_rebound_buy_pct = float(cfg.get("dip_rebound_buy_pct", 2.0))
-    dip_win_start = str(cfg.get("dip_window_start", "09:00"))
-    dip_win_end = str(cfg.get("dip_window_end", "10:00"))
-    allow_dip_add = bool(cfg.get("allow_dip_add_on_holding", True))
-
-    # Rule B params
-    enable_open_sell = bool(cfg.get("enable_morning_open_dip_sell", True))
-    open_dip_sell_pct = float(cfg.get("morning_open_dip_sell_pct", 2.0))
-    selloff_win_start = str(cfg.get("morning_selloff_window_start", "09:00"))
-    selloff_win_end = str(cfg.get("morning_selloff_window_end", "10:00"))
-    morning_rebuy_rebound_pct = float(cfg.get("morning_rebuy_rebound_pct", 2.0))
-    morning_rebuy_inr_discount = float(cfg.get("morning_rebuy_inr_discount", 5.0))
-
-    emergency_sl_pct = float(cfg.get("emergency_sl_pct", 10.0))
-    require_same_day = bool(cfg.get("require_same_day_move", True))
-    apply_same_day_to_sl = bool(cfg.get("apply_same_day_to_emergency_sl", False))
-    include_charges = bool(cfg.get("include_delivery_charges", True))
-    conviction = int(indicators.get("conviction_score", 50))
-    sizing_mult = float(indicators.get("sizing_multiplier", 1.0))
-
-    dt_now = now_ist()
-    if current_hhmm:
-        from datetime import datetime as _dt
-        h, m = map(int, current_hhmm.split(":"))
-        eval_dt = dt_now.replace(hour=h, minute=m, second=0, microsecond=0)
-    else:
-        eval_dt = dt_now
-
+    # --- evaluation clock ---
+    simulated_clock = current_hhmm is not None or today_date is not None
+    if eval_dt is None:
+        eval_dt = now_ist()
+        if today_date:
+            d = _valid_date(today_date)
+            if d:
+                eval_dt = eval_dt.replace(year=d.year, month=d.month, day=d.day)
+        if current_hhmm:
+            parts = current_hhmm.split(":")
+            eval_dt = eval_dt.replace(hour=int(parts[0]), minute=int(parts[1]),
+                                      second=int(parts[2]) if len(parts) > 2 else 0, microsecond=0)
     today_str = today_date or eval_dt.strftime("%Y-%m-%d")
-    bought_date = symbol_record.get("bought_date")
-    is_same_day = (bought_date == today_str) if bought_date else True
-    same_day_ok = (not require_same_day) or is_same_day
+    trading = is_trading_day_flag
+    if trading is None:
+        trading = True if simulated_clock else is_trading_day(eval_dt)
+    in_session = bypass_time_window or (trading and time(9, 15) <= eval_dt.time() <= time(15, 30))
 
-    dip_window_ok = bypass_time_window or is_in_morning_window(dip_win_start, dip_win_end, eval_dt)
-    selloff_window_ok = bypass_time_window or is_in_morning_window(selloff_win_start, selloff_win_end, eval_dt)
-    exit_window_ok = bypass_time_window or (not cfg.get("enforce_morning_on_exits", False)) or dip_window_ok
+    def window_ok(start: str, end: str) -> bool:
+        if bypass_time_window:
+            return True
+        if not trading:
+            return False
+        # is_in_morning_window clamps to session and fails closed on bad strings;
+        # end inclusive at exactly HH:MM:00 per review test plan.
+        if is_in_morning_window(start, end, eval_dt):
+            return True
+        try:
+            from backend.config import parse_hhmm
+            return eval_dt.time() == parse_hhmm(end) and time(9, 15) <= eval_dt.time() <= time(15, 30)
+        except Exception:
+            return False
 
-    qty = int(symbol_record.get("quantity", 0))
-    avg_entry = symbol_record.get("avg_entry_price")
-    morning_open = float(symbol_record.get("morning_open") or 0.0)
-    dip_buy_done = bool(symbol_record.get("dip_buy_done", False))
-    dip_trough = symbol_record.get("dip_trough_price")
+    dip_window_ok = window_ok(str(cfg.get("dip_window_start", "09:00")), str(cfg.get("dip_window_end", "10:00")))
+    selloff_window_ok = window_ok(str(cfg.get("morning_selloff_window_start", "09:00")),
+                                  str(cfg.get("morning_selloff_window_end", "10:00")))
 
-    # ── STATE 1: HOLDING ──────────────────────────────────────────────
-    if state == "HOLDING":
-        if not avg_entry or qty <= 0:
-            return TradeAction(
-                action="STATE_UPDATE",
-                state_before=state,
-                state_after="IDLE_CASH",
-                reason="No quantity held; returning to IDLE_CASH",
-                updates={"state": "IDLE_CASH", "avg_entry_price": None, "quantity": 0, "dip_buy_done": False, "dip_trough_price": None},
-            )
-        pnl_pct = ((ltp - avg_entry) / avg_entry) * 100.0
+    def hold(reason: str, updates: Optional[Dict[str, Any]] = None, code: Optional[str] = None,
+             after: Optional[str] = None) -> TradeAction:
+        u = dict(updates or {})
+        u.setdefault("prev_tick_ltp", ltp if _finite_pos(ltp) else rec.get("prev_tick_ltp"))
+        u.setdefault("prev_tick_date", today_str)
+        meaningful = {k for k in u if k not in ("prev_tick_ltp", "prev_tick_date")}
+        return TradeAction(action="STATE_UPDATE" if meaningful else "HOLD", state_before=state,
+                           state_after=after or u.get("state", state), price=ltp if _finite_pos(ltp) else 0.0,
+                           reason=reason, updates=u, blocked_code=code, signal_date=today_str)
 
-        # Priority 1: +5% same-day arm -> UPRUN_TRAILING
-        if pnl_pct >= profit_arm_pct:
-            if not same_day_ok:
-                return TradeAction(
-                    action="HOLD",
-                    state_before="HOLDING",
-                    state_after="HOLDING",
-                    price=ltp,
-                    reason=(
-                        f"BLOCKED (Multi-day >1d): {pnl_pct:+.2f}% above bought price Rs {avg_entry:.2f}, "
-                        f"but bought on {bought_date} (not today {today_str}). Same-day move rule active."
-                    ),
-                )
-            return TradeAction(
-                action="STATE_UPDATE",
-                state_before="HOLDING",
-                state_after="UPRUN_TRAILING",
-                price=ltp,
-                reason=(
-                    f"Same-day move! Crossed +{profit_arm_pct:.2f}% above bought price Rs {avg_entry:.2f} "
-                    f"({pnl_pct:+.2f}% at Rs {ltp:.2f} today). Armed UPRUN_TRAILING — waiting for uprun "
-                    f"to finish (> {trail_exit_drop_pct:.2f}% dip from peak OR < +{profit_arm_pct:.2f}% floor)."
-                ),
-                updates={
-                    "state": "UPRUN_TRAILING",
-                    "peak_price": ltp,
-                    "dip_trough_price": None,
-                },
-            )
+    if not rec.get("enabled", True):
+        return TradeAction(action="HOLD", state_before=state, state_after=state, reason="Symbol paused")
+    if state not in KNOWN_STATES:
+        return hold(f"Unknown state {state!r} — holding, needs review.", code="UNKNOWN_STATE")
+    ltp_f = _finite_pos(ltp)
+    if ltp_f is None:
+        return TradeAction(action="HOLD", state_before=state, state_after=state,
+                           reason="Invalid/stale LTP — no action.", blocked_code="DATA_INVALID")
+    ltp = ltp_f
+    exec_price = round(ltp, 2)
 
-        # Priority 2: Hard Emergency Stop-Loss (-10% below bought price)
-        sl_same_day_ok = (not apply_same_day_to_sl) or same_day_ok
-        if pnl_pct <= -emergency_sl_pct and exit_window_ok and sl_same_day_ok:
-            sell_price = round(ltp, 2)
-            charges = estimate_cnc_charges("SELL", sell_price, qty, include_charges)
-            return TradeAction(
-                action="SELL",
-                side="SELL",
-                quantity=qty,
-                price=sell_price,
-                state_before="HOLDING",
-                state_after="STOPPED_COOLDOWN",
-                is_emergency_sl=True,
-                estimated_charges=charges,
-                reason=(
-                    f"Emergency SL triggered at {pnl_pct:.2f}% below bought price Rs {avg_entry:.2f} "
-                    f"(<= -{emergency_sl_pct:.2f}%). Needs approval to sell {qty} shares @ Rs {sell_price:.2f}."
-                ),
-                updates={
-                    "state": "STOPPED_COOLDOWN",
-                    "quantity": 0,
-                    "peak_price": None,
-                    "sold_price": sell_price,
-                    "proceeds_capital": max(0.0, round(sell_price * qty - charges, 2)),
-                    "trough_price": sell_price,
-                    "dip_buy_done": False,
-                    "dip_trough_price": None,
-                    "rebuy_mode": None,
-                },
-            )
+    qty = int(rec.get("quantity") or 0)
+    avg_entry = _finite_pos(rec.get("avg_entry_price"))
+    if qty < 0:
+        return hold("Negative quantity in record — holding, needs review.", code="DATA_INVALID")
+    if qty > 0 and avg_entry is None and state in ("HOLDING", "UPRUN_TRAILING"):
+        return hold("Holding with missing avg entry price — quantity preserved, needs review.",
+                    code="DATA_INVALID")
 
-        # Priority 3 (Rule B): Morning Open Sell-Off Protection (owned stock, before 10:00 AM IST)
-        if enable_open_sell and selloff_window_ok and morning_open > 0:
-            drop_from_open_pct = ((morning_open - ltp) / morning_open) * 100.0
-            if drop_from_open_pct >= open_dip_sell_pct:
-                sell_price = round(ltp, 2)
-                charges = estimate_cnc_charges("SELL", sell_price, qty, include_charges)
-                proceeds = max(0.0, round(sell_price * qty - charges, 2))
-                return TradeAction(
-                    action="SELL",
-                    side="SELL",
-                    quantity=qty,
-                    price=sell_price,
-                    state_before="HOLDING",
-                    state_after="DOWNRUN_WAITING",
-                    is_morning_open_sell=True,
-                    estimated_charges=charges,
-                    reason=(
-                        f"Morning Open Sell-Off (Rule B): dropped -{drop_from_open_pct:.2f}% "
-                        f"(>= -{open_dip_sell_pct:.2f}%) from day's open Rs {morning_open:.2f} before {selloff_win_end} IST. "
-                        f"Sell {qty} sh @ Rs {sell_price:.2f}, lock Rs {proceeds:,.2f} -> rebuy max shares when "
-                        f"rebound > +{morning_rebuy_rebound_pct:.1f}% (< Rs {sell_price:.2f}) OR <= Rs {sell_price - morning_rebuy_inr_discount:.2f}."
-                    ),
-                    updates={
-                        "state": "DOWNRUN_WAITING",
-                        "quantity": 0,
-                        "peak_price": None,
-                        "sold_price": sell_price,
-                        "proceeds_capital": proceeds,
-                        "trough_price": sell_price,
-                        "initial_cycle_qty": qty,
-                        "dip_buy_done": False,
-                        "dip_trough_price": None,
-                        "rebuy_mode": "MORNING_SELLOFF",
-                    },
-                )
+    # --- expiry of arm states (EOD) ---
+    expiry_updates: Dict[str, Any] = {}
+    if state == "UPRUN_TRAILING" and rec.get("arm_date") not in (None, today_str):
+        state = "HOLDING"; rec["state"] = state
+        expiry_updates = {"state": "HOLDING", "peak_price": None, "arm_date": None}
+        rec.update(expiry_updates)
+    elif state == "DIP_TRAILING" and rec.get("dip_arm_date") not in (None, today_str):
+        state = "IDLE_CASH"; rec["state"] = state
+        expiry_updates = {"state": "IDLE_CASH", "dip_trough_price": None, "dip_arm_date": None}
+        rec.update(expiry_updates)
+    elif state == "DOWNRUN_WAITING" and rec.get("sold_date") not in (None, today_str):
+        state = "IDLE_CASH"; rec["state"] = state
+        expiry_updates = {"state": "IDLE_CASH", "sold_price": None, "proceeds_capital": 0.0,
+                          "trough_price": None, "rebuy_mode": None, "sold_date": None}
+        rec.update(expiry_updates)
+    if rec.get("dip_trough_price") is not None and rec.get("dip_arm_date") not in (None, today_str) and state == "HOLDING":
+        expiry_updates.update({"dip_trough_price": None, "dip_arm_date": None})
+        rec.update(expiry_updates)
 
-        # Priority 4 (Rule A on held stock): Dip crosses -4% -> wait for > +2% uprally (09:00–10:00 AM IST)
-        if allow_dip_add and not dip_buy_done:
-            if dip_trough is None:
-                if pnl_pct <= -dip_arm_pct:
-                    if not same_day_ok:
-                        return TradeAction(
-                            action="HOLD",
-                            state_before="HOLDING",
-                            state_after="HOLDING",
-                            price=ltp,
-                            reason=(
-                                f"BLOCKED (Multi-day >1d): {pnl_pct:.2f}% below bought price Rs {avg_entry:.2f}, "
-                                f"but bought on {bought_date} (not today {today_str}). Same-day move rule active."
-                            ),
-                        )
-                    return TradeAction(
-                        action="STATE_UPDATE",
-                        state_before="HOLDING",
-                        state_after="HOLDING",
-                        price=ltp,
-                        reason=(
-                            f"Dip-Add Armed (Rule A): {pnl_pct:.2f}% crossed -{dip_arm_pct:.1f}% below bought Rs {avg_entry:.2f}. "
-                            f"Tracking trough Rs {ltp:.2f} — will buy ONLY after > +{dip_rebound_buy_pct:.1f}% rebound ({dip_win_start}–{dip_win_end} IST)."
-                        ),
-                        updates={"dip_trough_price": ltp},
-                    )
-            else:
-                trough = min(float(dip_trough), ltp)
-                rebound_pct = ((ltp - trough) / trough) * 100.0 if trough > 0 else 0.0
-                if rebound_pct > dip_rebound_buy_pct:
-                    if not dip_window_ok:
-                        return TradeAction(
-                            action="HOLD",
-                            state_before="HOLDING",
-                            state_after="HOLDING",
-                            price=ltp,
-                            reason=(
-                                f"Dip rebound +{rebound_pct:.2f}% ready, BLOCKED outside {dip_win_start}–{dip_win_end} IST window."
-                            ),
-                        )
-                    if not same_day_ok:
-                        return TradeAction(
-                            action="HOLD",
-                            state_before="HOLDING",
-                            state_after="HOLDING",
-                            price=ltp,
-                            reason=f"BLOCKED (Multi-day >1d): bought on {bought_date} (not today {today_str}).",
-                        )
-                    ind_ok = (not cfg.get("require_indicator_confirm_dip", False)) or (
-                        conviction >= int(cfg.get("min_conviction_to_buy", 35))
-                    )
-                    if ind_ok:
-                        current_invested = avg_entry * qty
-                        base_cap = float(cfg.get("base_order_capital", 0.0))
-                        max_cap = float(cfg.get("max_capital_per_stock", 60000.0))
-                        remaining_room = max(0.0, max_cap - current_invested)
-                        target_cap = base_cap * sizing_mult if cfg.get("use_conviction_sizing", True) else base_cap
-                        alloc_cap = min(target_cap, remaining_room, max(available_cash, 0.0))
-                        add_qty = _max_shares_for_proceeds(alloc_cap, ltp, include_charges)
-                        if add_qty > 0:
-                            buy_price = round(ltp, 2)
-                            new_qty = qty + add_qty
-                            new_avg = round((avg_entry * qty + buy_price * add_qty) / new_qty, 2)
-                            charges = estimate_cnc_charges("BUY", buy_price, add_qty, include_charges)
-                            return TradeAction(
-                                action="BUY",
-                                side="BUY",
-                                quantity=add_qty,
-                                price=buy_price,
-                                state_before="HOLDING",
-                                state_after="HOLDING",
-                                is_dip_add=True,
-                                estimated_charges=charges,
-                                reason=(
-                                    f"Dip-Rebound BUY (Rule A): crossed -{dip_arm_pct:.1f}% then surged +{rebound_pct:.2f}% "
-                                    f"(> +{dip_rebound_buy_pct:.1f}%) from trough Rs {trough:.2f}. "
-                                    f"Add {add_qty} sh @ Rs {buy_price:.2f} (new avg Rs {new_avg:.2f})."
-                                ),
-                                updates={
-                                    "state": "HOLDING",
-                                    "quantity": new_qty,
-                                    "avg_entry_price": new_avg,
-                                    "last_buy_price": buy_price,
-                                    "bought_date": today_str,
-                                    "dip_buy_done": True,
-                                    "dip_trough_price": None,
-                                },
-                            )
-                trough_upd = trough < float(dip_trough)
-                return TradeAction(
-                    action="STATE_UPDATE" if trough_upd else "HOLD",
-                    state_before="HOLDING",
-                    state_after="HOLDING",
-                    price=ltp,
-                    reason=(
-                        f"Dip-Add Armed: trough Rs {trough:.2f}, rebound {rebound_pct:+.2f}% / >+{dip_rebound_buy_pct:.1f}% needed "
-                        f"({dip_win_start}–{dip_win_end} IST)."
-                    ),
-                    updates={"dip_trough_price": trough} if trough_upd else {},
-                )
+    # --- same-day (fail closed) ---
+    bought = _valid_date(rec.get("bought_date"))
+    tranches = rec.get("tranches") or []
+    tranche_dates = [_valid_date(t.get("bought_date")) for t in tranches if isinstance(t, dict)]
+    if tranche_dates:
+        is_same_day = all(d is not None and d.isoformat() == today_str for d in tranche_dates)
+    else:
+        is_same_day = bought is not None and bought.isoformat() == today_str
+    same_day_ok = (not cfg.get("require_same_day_move", True)) or is_same_day
 
-        age_note = "same-day eligible" if is_same_day else f"bought {bought_date} (>1d blocked)"
-        dip_note = "dip add used" if dip_buy_done else f"dip -{dip_arm_pct:.1f}%->+{dip_rebound_buy_pct:.1f}%"
-        return TradeAction(
-            action="HOLD",
-            state_before=state,
-            state_after=state,
-            price=ltp,
-            reason=(
-                f"Holding ({pnl_pct:+.2f}% vs bought Rs {avg_entry:.2f}, {age_note}); "
-                f"+{profit_arm_pct:.1f}% arm / {dip_note}"
-            ),
-        )
+    conviction_raw = (indicators or {}).get("conviction_score")
+    indicators_ok = (indicators or {}).get("data_sufficient", True) is not False and conviction_raw is not None
+    conviction = max(0, min(100, int(conviction_raw))) if indicators_ok else None
+    sizing_mult = max(0.5, min(1.5, float((indicators or {}).get("sizing_multiplier", 1.0) or 1.0)))
+    min_conviction = int(cfg.get("min_conviction_to_buy", 35))
+    max_cap = float(cfg.get("max_capital_per_stock", 60000.0))
+    base_cap = float(cfg.get("base_order_capital", 0.0))
+    prev_tick = _finite_pos(rec.get("prev_tick_ltp")) if rec.get("prev_tick_date") in (None, today_str) else None
 
-    # ── STATE 2: UPRUN_TRAILING (Rules 1 & 2 + Hard +5% Floor) ────────
+    def buy_blocked(alloc_cap: float, *, new_position: bool, ceiling: Optional[float]) -> Optional[Tuple[str, str]]:
+        if not in_session:
+            return "OUTSIDE_SESSION", "Outside NSE session/trading day — buy blocked."
+        if daily_loss_kill_active:
+            return "DAILY_LOSS_KILL", "Daily loss kill active — new buys blocked."
+        if daily_orders_remaining is not None and daily_orders_remaining <= 0:
+            return "DAILY_ORDER_CAP", "Daily order cap reached — buy blocked."
+        if ceiling is not None and not exec_price < ceiling:
+            return "PRICE_CEILING", f"Buy price Rs {exec_price:.2f} not below ceiling Rs {ceiling:.2f}."
+        if not indicators_ok:
+            return "INSUFFICIENT_INDICATOR_DATA", "Indicator data insufficient — buy blocked."
+        if conviction is not None and conviction < min_conviction:
+            return "LOW_CONVICTION", f"Conviction {conviction} < minimum {min_conviction} — buy blocked."
+        if new_position and open_positions_count >= int(cfg.get("max_open_positions", 8)):
+            return "MAX_POSITIONS", "Max open positions reached — buy blocked."
+        if alloc_cap <= 0:
+            return "NO_NEW_CAPITAL", "Base capital Rs 0 — no new-capital buys (proceeds re-buys unaffected)."
+        return None
+
+    def sell_action(after: str, reason: str, updates: Dict[str, Any], **flags: Any) -> TradeAction:
+        charges = estimate_cnc_charges("SELL", exec_price, qty, True)
+        proceeds = max(0.0, round(exec_price * qty - charges, 2))
+        u = {"state": after, "quantity": 0, "sold_price": exec_price, "sold_date": today_str,
+             "proceeds_capital": proceeds, "trough_price": exec_price,
+             "prev_tick_ltp": ltp, "prev_tick_date": today_str, **updates}
+        return TradeAction(action="SELL", side="SELL", quantity=qty, price=exec_price, reason=reason,
+                           state_before=state, state_after=after, estimated_charges=charges,
+                           updates=u, signal_date=today_str, **flags)
+
+    def buy_action(buy_qty: int, reason: str, updates: Dict[str, Any], alloc_cap: float, **flags: Any) -> TradeAction:
+        charges = estimate_cnc_charges("BUY", exec_price, buy_qty, True)
+        u = {"state": "HOLDING", "avg_entry_price": exec_price, "cost_basis_price": exec_price,
+             "last_buy_price": exec_price, "bought_date": today_str, "quantity": buy_qty,
+             "peak_price": None, "arm_date": None, "dip_trough_price": None, "dip_arm_date": None,
+             "rebuy_mode": None, "prev_tick_ltp": ltp, "prev_tick_date": today_str,
+             "tranches": [{"qty": buy_qty, "price": exec_price, "bought_date": today_str,
+                           "source": flags.get("_tranche_source", "BUY")}],
+             **updates}
+        u.pop("_tranche_source", None)
+        return TradeAction(action="BUY", side="BUY", quantity=buy_qty, price=exec_price, reason=reason,
+                           state_before=state, state_after="HOLDING", estimated_charges=charges,
+                           updates=u, alloc_cap=alloc_cap, signal_date=today_str,
+                           **{k: v for k, v in flags.items() if not k.startswith("_")})
+
+    owned = qty > 0 and avg_entry is not None and state in ("HOLDING", "UPRUN_TRAILING")
+    pnl_pct = ((ltp - avg_entry) / avg_entry * 100.0) if owned else 0.0
+
+    # --- protection: emergency SL first in every owned state ---
+    if owned and pnl_pct <= -float(cfg.get("emergency_sl_pct", 10.0)):
+        if not in_session:
+            return hold("Emergency SL level reached but outside session — will signal at open.",
+                        expiry_updates, code="OUTSIDE_SESSION")
+        return sell_action(
+            "STOPPED_COOLDOWN",
+            f"Emergency SL: {pnl_pct:.2f}% vs bought Rs {avg_entry:.2f} (<= -{float(cfg['emergency_sl_pct']):.2f}%). "
+            f"Sell {qty} sh @ Rs {exec_price:.2f}.",
+            {"peak_price": None, "arm_date": None, "dip_trough_price": None, "dip_arm_date": None,
+             "rebuy_mode": None, "anchor_buy_price": None, "anchor_date": None, "anchor_source": None,
+             "tranches": []},
+            is_emergency_sl=True)
+
+    # --- protection: morning sell-off (dated open, window, any bought date) ---
+    morning_open = _finite_pos(rec.get("morning_open"))
+    morning_open_valid = morning_open is not None and rec.get("morning_open_date") in (None, today_str)
+    if (owned and cfg.get("enable_morning_open_dip_sell", True) and selloff_window_ok
+            and morning_open_valid):
+        drop_open = (morning_open - ltp) / morning_open * 100.0
+        if drop_open >= float(cfg.get("morning_open_dip_sell_pct", 2.0)):
+            return sell_action(
+                "DOWNRUN_WAITING",
+                f"Morning Open Sell-Off (Rule B): -{drop_open:.2f}% from open Rs {morning_open:.2f}. "
+                f"Sell {qty} sh @ Rs {exec_price:.2f}; re-buy max shares on >+{float(cfg['morning_rebuy_rebound_pct']):.1f}% "
+                f"rebound below sold, or <= sold - max(Rs {float(cfg['morning_rebuy_inr_discount']):.2f}, "
+                f"{float(cfg['morning_rebuy_min_discount_pct']):.2f}%).",
+                {"peak_price": None, "arm_date": None, "initial_cycle_qty": qty,
+                 "dip_buy_done": False, "dip_buy_done_date": None, "dip_trough_price": None,
+                 "dip_arm_date": None, "rebuy_mode": "MORNING_SELLOFF", "tranches": []},
+                is_morning_open_sell=True)
+
+    if not in_session and state not in ("STOPPED_COOLDOWN",):
+        return hold("Outside NSE session/trading day — no signals.", expiry_updates,
+                    code="OUTSIDE_SESSION")
+
+    # --- UPRUN_TRAILING ---
     if state == "UPRUN_TRAILING":
-        if not avg_entry or qty <= 0:
-            return TradeAction(
-                action="STATE_UPDATE",
-                state_before=state,
-                state_after="IDLE_CASH",
-                reason="Empty position in UPRUN_TRAILING; resetting to IDLE_CASH",
-                updates={"state": "IDLE_CASH", "peak_price": None},
-            )
+        if not owned:
+            return hold("Empty UPRUN position — resetting to IDLE_CASH.",
+                        {"state": "IDLE_CASH", "peak_price": None, "arm_date": None})
+        peak = max(_finite_pos(rec.get("peak_price")) or ltp, ltp)
+        drop_peak = (peak - ltp) / peak * 100.0
+        arm_floor = avg_entry * (1.0 + float(cfg["profit_arm_pct"]) / 100.0)
+        hit_trail = drop_peak > float(cfg["trail_exit_drop_pct"])
+        hit_floor = bool(cfg.get("sell_if_below_profit_arm", True)) and ltp < arm_floor
+        if hit_trail or hit_floor:
+            why = (f"Floor SELL: Rs {exec_price:.2f} below +{float(cfg['profit_arm_pct']):.2f}% floor "
+                   f"Rs {arm_floor:.2f} (peak Rs {peak:.2f})." if hit_floor and not hit_trail else
+                   f"Peak-trail SELL: dropped {drop_peak:.2f}% (> {float(cfg['trail_exit_drop_pct']):.2f}%) "
+                   f"from peak Rs {peak:.2f} (bought Rs {avg_entry:.2f}).")
+            return sell_action("DOWNRUN_WAITING", why + " Re-buy max shares after rebound below sold price.",
+                               {"peak_price": peak, "arm_date": None, "initial_cycle_qty": qty,
+                                "dip_buy_done": False, "dip_buy_done_date": None,
+                                "dip_trough_price": None, "dip_arm_date": None,
+                                "rebuy_mode": "PEAK_TRAIL", "tranches": []})
+        updates = dict(expiry_updates)
+        if peak > float(rec.get("peak_price") or 0):
+            updates["peak_price"] = peak
+        return hold(f"Upper-range HOLD: peak Rs {peak:.2f}, drop {drop_peak:.2f}%.", updates)
 
-        peak = max(float(symbol_record.get("peak_price") or ltp), ltp)
-        drop_from_peak_pct = ((peak - ltp) / peak) * 100.0 if peak > 0 else 0.0
-        arm_price = round(avg_entry * (1.0 + profit_arm_pct / 100.0), 2)
-
-        hit_peak_trail = drop_from_peak_pct > trail_exit_drop_pct
-        hit_arm_floor = sell_if_below_arm and (ltp < arm_price)
-
-        if (hit_peak_trail or hit_arm_floor) and exit_window_ok:
-            sell_price = round(ltp, 2)
-            charges = estimate_cnc_charges("SELL", sell_price, qty, include_charges)
-            proceeds = max(0.0, round(sell_price * qty - charges, 2))
-            if hit_arm_floor and not hit_peak_trail:
-                trigger_msg = (
-                    f"+{profit_arm_pct:.2f}% Floor SELL (immediate): price Rs {sell_price:.2f} fell below "
-                    f"arm floor Rs {arm_price:.2f} (bought Rs {avg_entry:.2f}, peak Rs {peak:.2f}, "
-                    f"drop {drop_from_peak_pct:.2f}%). "
-                )
+    # --- HOLDING ---
+    if state == "HOLDING":
+        if not owned:
+            if qty == 0:
+                return hold("No quantity held — IDLE_CASH.",
+                            {"state": "IDLE_CASH", "avg_entry_price": None, "quantity": 0,
+                             "dip_trough_price": None, "dip_arm_date": None})
+            return hold("Holding data inconsistent — preserved, needs review.", code="DATA_INVALID")
+        # +5% arm (same-day only); multi-day note falls through to dip logic.
+        if pnl_pct >= float(cfg["profit_arm_pct"]):
+            if same_day_ok:
+                return hold(f"Same-day +{pnl_pct:.2f}% crossed +{float(cfg['profit_arm_pct']):.2f}% — "
+                            f"UPRUN_TRAILING armed, peak Rs {ltp:.2f}.",
+                            {"state": "UPRUN_TRAILING", "peak_price": ltp, "arm_date": today_str,
+                             "dip_trough_price": None, "dip_arm_date": None})
+            # fall through: protections already checked; dip-add cannot trigger at +5%.
+            return hold(f"Multi-day hold: +{pnl_pct:.2f}% vs bought Rs {avg_entry:.2f}, bought "
+                        f"{rec.get('bought_date') or 'unknown date'} — same-day rule blocks peak-trail arm.",
+                        expiry_updates, code="MULTI_DAY_BLOCK")
+        # Dip-add (Rule A on holding), once per day, arm+buy inside window.
+        dip_done_today = bool(rec.get("dip_buy_done")) and rec.get("dip_buy_done_date") in (None, today_str)
+        if cfg.get("allow_dip_add_on_holding", True) and not dip_done_today:
+            dip_trough = _finite_pos(rec.get("dip_trough_price"))
+            if dip_trough is None:
+                if pnl_pct <= -float(cfg["dip_arm_pct"]):
+                    if not same_day_ok:
+                        return hold(f"Multi-day/unknown bought date: dip-add blocked at {pnl_pct:.2f}%.",
+                                    expiry_updates, code="MULTI_DAY_BLOCK")
+                    if not dip_window_ok:
+                        return hold("Dip level reached outside morning window — not arming.",
+                                    expiry_updates, code="OUTSIDE_WINDOW")
+                    return hold(f"Dip-Add Armed (Rule A): {pnl_pct:.2f}% vs bought Rs {avg_entry:.2f}; "
+                                f"trough Rs {ltp:.2f}, buy only after >+{float(cfg['dip_rebound_buy_pct']):.1f}% rebound.",
+                                {"dip_trough_price": ltp, "dip_arm_date": today_str})
             else:
-                trigger_msg = (
-                    f"Peak-trail SELL (Rule 1/2): dropped {drop_from_peak_pct:.2f}% "
-                    f"(> {trail_exit_drop_pct:.2f}%) from peak Rs {peak:.2f} (bought Rs {avg_entry:.2f}). "
-                )
-            return TradeAction(
-                action="SELL",
-                side="SELL",
-                quantity=qty,
-                price=sell_price,
-                state_before="UPRUN_TRAILING",
-                state_after="DOWNRUN_WAITING",
-                estimated_charges=charges,
-                reason=(
-                    f"{trigger_msg}"
-                    f"Locked Rs {proceeds:,.2f} net proceeds -> waiting for negative rally & "
-                    f"+{rebound_buy_pct:.2f}% rebound below Rs {sell_price:.2f}."
-                ),
-                updates={
-                    "state": "DOWNRUN_WAITING",
-                    "quantity": 0,
-                    "peak_price": peak,
-                    "sold_price": sell_price,
-                    "proceeds_capital": proceeds,
-                    "trough_price": sell_price,
-                    "initial_cycle_qty": qty,
-                    "dip_buy_done": False,
-                    "dip_trough_price": None,
-                    "rebuy_mode": "PEAK_TRAIL",
-                },
-            )
+                trough = min(dip_trough, ltp)
+                rebound = (ltp - trough) / trough * 100.0
+                if rebound > float(cfg["dip_rebound_buy_pct"]):
+                    crossed = prev_tick is None or (prev_tick - trough) / trough * 100.0 <= float(cfg["dip_rebound_buy_pct"])
+                    alloc = min(base_cap * sizing_mult if cfg.get("use_conviction_sizing", True) else base_cap,
+                                max(0.0, max_cap - avg_entry * qty), max(0.0, available_cash))
+                    blocked = None
+                    if not dip_window_ok:
+                        blocked = ("OUTSIDE_WINDOW", "Dip rebound ready outside morning window.")
+                    elif not same_day_ok:
+                        blocked = ("MULTI_DAY_BLOCK", "Dip-add blocked: not bought today.")
+                    elif not crossed:
+                        blocked = ("NO_UPWARD_CROSSING", "Dip rebound already exceeded on prior tick — trough reset.")
+                    else:
+                        blocked = buy_blocked(alloc, new_position=False, ceiling=avg_entry)
+                    if blocked:
+                        return hold(blocked[1] + " Trough reset; fresh rebound required.",
+                                    {"dip_trough_price": ltp, "dip_arm_date": today_str}, code=blocked[0])
+                    add_qty = _max_shares_for_proceeds(alloc, exec_price, True)
+                    if add_qty <= 0:
+                        return hold(f"Dip rebound ready but allocation Rs {alloc:,.2f} buys 0 shares.",
+                                    {"dip_trough_price": ltp, "dip_arm_date": today_str}, code="INSUFFICIENT_CAPITAL")
+                    cost_basis = _finite_pos(rec.get("cost_basis_price")) or avg_entry
+                    new_qty = qty + add_qty
+                    new_cost = round((cost_basis * qty + exec_price * add_qty) / new_qty, 2)
+                    new_tranches = list(tranches) + [{"qty": add_qty, "price": exec_price,
+                                                      "bought_date": today_str, "source": "DIP_ADD"}]
+                    act = buy_action(add_qty,
+                                     f"Dip-Rebound BUY (Rule A): +{rebound:.2f}% from trough Rs {trough:.2f}; "
+                                     f"add {add_qty} sh @ Rs {exec_price:.2f}.",
+                                     {"quantity": new_qty, "avg_entry_price": avg_entry,
+                                      "cost_basis_price": new_cost, "bought_date": rec.get("bought_date"),
+                                      "dip_buy_done": True, "dip_buy_done_date": today_str,
+                                      "tranches": new_tranches, "_tranche_source": "DIP_ADD"},
+                                     alloc, is_dip_add=True)
+                    return act
+                updates = dict(expiry_updates)
+                if trough < dip_trough:
+                    updates["dip_trough_price"] = trough
+                return hold(f"Dip-Add Armed: trough Rs {trough:.2f}, rebound {rebound:+.2f}% "
+                            f"(>+{float(cfg['dip_rebound_buy_pct']):.1f}% needed).", updates)
+        return hold(f"Holding ({pnl_pct:+.2f}% vs bought Rs {avg_entry:.2f}).", expiry_updates)
 
-        updates = {"peak_price": peak} if peak > float(symbol_record.get("peak_price") or 0) else {}
-        floor_note = f" | floor Rs {arm_price:.2f}" if sell_if_below_arm else ""
-        return TradeAction(
-            action="STATE_UPDATE" if updates else "HOLD",
-            state_before="UPRUN_TRAILING",
-            state_after="UPRUN_TRAILING",
-            price=ltp,
-            reason=(
-                f"Upper-range HOLD (Rule 2): peak Rs {peak:.2f}, drop {drop_from_peak_pct:.2f}% "
-                f"(<= {trail_exit_drop_pct:.2f}% exit trigger{floor_note})."
-            ),
-            updates=updates,
-        )
-
-    # ── STATE 3: DOWNRUN_WAITING (Rule 3 OR Rule B Dual-OR Re-Buy) ────
+    # --- DOWNRUN_WAITING (re-buys from proceeds) ---
     if state == "DOWNRUN_WAITING":
-        sold_price = float(symbol_record.get("sold_price") or ltp)
-        proceeds_capital = float(symbol_record.get("proceeds_capital") or 0.0)
-        trough = min(float(symbol_record.get("trough_price") or ltp), ltp)
-        rebound_pct = ((ltp - trough) / trough) * 100.0 if trough > 0 else 0.0
-        trough_updated = trough < float(symbol_record.get("trough_price") or float("inf"))
-        rebuy_mode = symbol_record.get("rebuy_mode") or "PEAK_TRAIL"
-
-        if rebuy_mode == "MORNING_SELLOFF":
-            # Rule B: OR Gate 1 (resurge STRICTLY > +2% AND below sold price)
-            #      OR Gate 2 (<= sold_price - max(Rs 5, round-trip charges + buffer) when charge-safe enabled)
-            cond_rebound = (rebound_pct > morning_rebuy_rebound_pct) and (ltp < sold_price)
+        sold_price = _finite_pos(rec.get("sold_price"))
+        proceeds = float(rec.get("proceeds_capital") or 0.0)
+        trough = min(_finite_pos(rec.get("trough_price")) or ltp, ltp)
+        if sold_price is None or proceeds <= 0:
+            return hold("Downrun record missing sold price/proceeds — holding, needs review.",
+                        expiry_updates, code="DATA_INVALID")
+        rebound = (ltp - trough) / trough * 100.0
+        mode = rec.get("rebuy_mode") or "PEAK_TRAIL"
+        alloc = min(proceeds, max_cap, max(0.0, available_cash) if available_cash > 0 else proceeds)
+        # available_cash in LIVE is proceeds-earmarked by engine; if engine passes
+        # 0/unknown we still cap by proceeds + Rs60k here and engine rechecks funds.
+        if mode == "MORNING_SELLOFF":
+            if rec.get("sold_date") not in (None, today_str):
+                return hold("Morning re-buy expired (same-day only).", expiry_updates, code="EXPIRED")
             eff_discount = charge_safe_rebuy_discount(
-                sold_price=sold_price,
-                qty=int(symbol_record.get("initial_cycle_qty") or 1),
-                base_inr_discount=morning_rebuy_inr_discount,
-                charge_safe=bool(cfg.get("morning_rebuy_charge_safe", True)),
-                min_discount_pct=float(cfg.get("morning_rebuy_min_discount_pct", 0.4)),
-                include_charges=include_charges,
-            )
-            discount_target = round(sold_price - eff_discount, 2)
-            cond_discount = ltp <= discount_target
-            gate_ind = True
-            if cfg.get("require_indicator_confirm_rebuy", False):
-                gate_ind = conviction >= int(cfg.get("min_conviction_to_buy", 35))
-
-            if (cond_rebound or cond_discount) and gate_ind and proceeds_capital > 0:
-                buy_price = round(ltp, 2)
-                buy_qty = _max_shares_for_proceeds(proceeds_capital, buy_price, include_charges)
+                sold_price, int(rec.get("initial_cycle_qty") or 0),
+                float(cfg["morning_rebuy_inr_discount"]), bool(cfg.get("morning_rebuy_charge_safe", True)),
+                float(cfg["morning_rebuy_min_discount_pct"]), True)
+            target = sold_price - eff_discount
+            cond_rebound = rebound > float(cfg["morning_rebuy_rebound_pct"]) and exec_price < sold_price
+            cond_discount = int(rec.get("initial_cycle_qty") or 0) > 0 and exec_price <= target + 1e-9
+            if cond_rebound or cond_discount:
+                crossed = True
+                if cond_rebound and not cond_discount:
+                    crossed = prev_tick is None or (prev_tick - trough) / trough * 100.0 <= float(cfg["morning_rebuy_rebound_pct"])
+                blocked = None if crossed else ("NO_UPWARD_CROSSING", "Morning rebound already exceeded — trough reset.")
+                if blocked is None:
+                    blocked = buy_blocked(alloc, new_position=True, ceiling=sold_price)
+                if blocked:
+                    return hold(blocked[1], {"trough_price": ltp}, code=blocked[0])
+                buy_qty = _max_shares_for_proceeds(alloc, exec_price, True)
                 if buy_qty <= 0:
-                    return TradeAction(
-                        action="HOLD",
-                        state_before=state,
-                        state_after=state,
-                        price=ltp,
-                        reason=f"Morning rebuy ready, but proceeds Rs {proceeds_capital:,.2f} < 1 share @ Rs {buy_price:.2f}.",
-                    )
-                charges = estimate_cnc_charges("BUY", buy_price, buy_qty, include_charges)
-                why = (
-                    f"resurged +{rebound_pct:.2f}% (> +{morning_rebuy_rebound_pct:.1f}%) from trough Rs {trough:.2f} below sold Rs {sold_price:.2f}"
-                    if cond_rebound
-                    else f"hit charge-safe discount Rs {eff_discount:.2f} below sold Rs {sold_price:.2f} (target <= Rs {discount_target:.2f})"
-                )
-                return TradeAction(
-                    action="BUY",
-                    side="BUY",
-                    quantity=buy_qty,
-                    price=buy_price,
-                    state_before="DOWNRUN_WAITING",
-                    state_after="HOLDING",
-                    is_rebuy=True,
-                    is_morning_rebuy=True,
-                    estimated_charges=charges,
-                    reason=(
-                        f"Morning Sell-Off REBUY (Rule B): {why}. "
-                        f"Buying MAX {buy_qty} sh @ Rs {buy_price:.2f} using sell proceeds Rs {proceeds_capital:,.2f}!"
-                    ),
-                    updates={
-                        "state": "HOLDING",
-                        "avg_entry_price": buy_price,
-                        "last_buy_price": buy_price,
-                        "bought_date": today_str,
-                        "quantity": buy_qty,
-                        "peak_price": None,
-                        "trough_price": trough,
-                        "dip_buy_done": False,
-                        "dip_trough_price": None,
-                        "rebuy_mode": None,
-                    },
-                )
-
-            return TradeAction(
-                action="STATE_UPDATE" if trough_updated else "HOLD",
-                state_before="DOWNRUN_WAITING",
-                state_after="DOWNRUN_WAITING",
-                price=ltp,
-                reason=(
-                    f"Waiting Rule B rebuy: trough Rs {trough:.2f}, rebound {rebound_pct:+.2f}%/>+{morning_rebuy_rebound_pct:.1f}% "
-                    f"(< Rs {sold_price:.2f}) OR <= Rs {discount_target:.2f} (-Rs {eff_discount:.2f})."
-                ),
-                updates={"trough_price": trough} if trough_updated else {},
-            )
-
-        # Standard Rule 3 (after Peak-Trail exit)
-        gate_rebound = rebound_pct >= rebound_buy_pct
-        gate_lower = (ltp < sold_price) if require_lower else True
-        if gate_lower and require_net_profit and sold_price > 0:
-            gate_lower = ltp < sold_price * 0.9975
-        gate_ind = True
-        if cfg.get("require_indicator_confirm_rebuy", False):
-            gate_ind = conviction >= int(cfg.get("min_conviction_to_buy", 35))
-
-        if gate_rebound and gate_lower and gate_ind and proceeds_capital > 0:
-            buy_price = round(ltp, 2)
-            buy_qty = _max_shares_for_proceeds(proceeds_capital, buy_price, include_charges)
+                    return hold("Morning re-buy ready but proceeds buy 0 shares.", {"trough_price": ltp},
+                                code="INSUFFICIENT_CAPITAL")
+                return buy_action(buy_qty,
+                                  f"Morning Sell-Off REBUY (Rule B): max {buy_qty} sh @ Rs {exec_price:.2f} "
+                                  f"from proceeds Rs {proceeds:,.2f} (discount floor Rs {eff_discount:.2f}).",
+                                  {"proceeds_capital": 0.0, "sold_price": None, "sold_date": None,
+                                   "trough_price": trough, "initial_cycle_qty": buy_qty,
+                                   "dip_buy_done": False, "dip_buy_done_date": None,
+                                   "_tranche_source": "MORNING_REBUY"},
+                                  alloc, is_rebuy=True, is_morning_rebuy=True)
+            updates = dict(expiry_updates)
+            if trough < float(rec.get("trough_price") or float("inf")):
+                updates["trough_price"] = trough
+            return hold(f"Waiting Rule B rebuy: trough Rs {trough:.2f}, rebound {rebound:+.2f}%, "
+                        f"discount target <= Rs {target:.2f}.", updates)
+        # Peak-trail rebuy
+        if rebound >= float(cfg["rebound_buy_pct"]) and exec_price < sold_price:
+            crossed = prev_tick is None or (prev_tick - trough) / trough * 100.0 < float(cfg["rebound_buy_pct"])
+            blocked = None if crossed else ("NO_UPWARD_CROSSING", "Rebound already exceeded on prior tick — trough reset.")
+            if blocked is None:
+                blocked = buy_blocked(alloc, new_position=True, ceiling=sold_price)
+            if blocked:
+                return hold(blocked[1], {"trough_price": ltp}, code=blocked[0])
+            buy_qty = _max_shares_for_proceeds(alloc, exec_price, True)
             if buy_qty <= 0:
-                return TradeAction(
-                    action="HOLD",
-                    state_before=state,
-                    state_after=state,
-                    price=ltp,
-                    reason=(
-                        f"Rebuy signal ready (+{rebound_pct:.2f}% from Rs {trough:.2f}), "
-                        f"but proceeds Rs {proceeds_capital:,.2f} < 1 share @ Rs {ltp:.2f}."
-                    ),
-                )
-            charges = estimate_cnc_charges("BUY", buy_price, buy_qty, include_charges)
-            return TradeAction(
-                action="BUY",
-                side="BUY",
-                quantity=buy_qty,
-                price=buy_price,
-                state_before="DOWNRUN_WAITING",
-                state_after="HOLDING",
-                is_rebuy=True,
-                estimated_charges=charges,
-                reason=(
-                    f"Rebuy Compounding (Rule 3): +{rebound_pct:.2f}% rally from trough Rs {trough:.2f} "
-                    f"AND Rs {buy_price:.2f} < sold Rs {sold_price:.2f}. "
-                    f"Reinvesting proceeds Rs {proceeds_capital:,.2f} into MAX {buy_qty} shares!"
-                ),
-                updates={
-                    "state": "HOLDING",
-                    "avg_entry_price": buy_price,
-                    "last_buy_price": buy_price,
-                    "bought_date": today_str,
-                    "quantity": buy_qty,
-                    "peak_price": None,
-                    "trough_price": trough,
-                    "dip_buy_done": False,
-                    "dip_trough_price": None,
-                    "rebuy_mode": None,
-                },
-            )
+                return hold("Rebuy ready but proceeds buy 0 shares.", {"trough_price": ltp},
+                            code="INSUFFICIENT_CAPITAL")
+            return buy_action(buy_qty,
+                              f"Rebuy (Rule 3): +{rebound:.2f}% from trough Rs {trough:.2f}, below sold "
+                              f"Rs {sold_price:.2f}; max {buy_qty} sh @ Rs {exec_price:.2f}.",
+                              {"proceeds_capital": 0.0, "sold_price": None, "sold_date": None,
+                               "trough_price": trough, "initial_cycle_qty": buy_qty,
+                               "dip_buy_done": False, "dip_buy_done_date": None,
+                               "_tranche_source": "PEAK_TRAIL_REBUY"},
+                              alloc, is_rebuy=True)
+        updates = dict(expiry_updates)
+        if trough < float(rec.get("trough_price") or float("inf")):
+            updates["trough_price"] = trough
+        blocked_note = " BLOCKED: price >= sold price." if exec_price >= sold_price else ""
+        return hold(f"Waiting downrun rebuy: trough Rs {trough:.2f}, rebound {rebound:+.2f}%/"
+                    f"{float(cfg['rebound_buy_pct']):.2f}%.{blocked_note}", updates)
 
-        reason_parts = [f"trough Rs {trough:.2f}", f"rebound {rebound_pct:+.2f}%/{rebound_buy_pct:.2f}%"]
-        if require_lower and ltp >= sold_price:
-            reason_parts.append(f"BLOCKED: LTP Rs {ltp:.2f} >= sold Rs {sold_price:.2f}")
-        elif not gate_ind:
-            reason_parts.append(f"waiting indicator score {conviction}/{cfg.get('min_conviction_to_buy', 35)}")
-        return TradeAction(
-            action="STATE_UPDATE" if trough_updated else "HOLD",
-            state_before="DOWNRUN_WAITING",
-            state_after="DOWNRUN_WAITING",
-            price=ltp,
-            reason=f"Waiting for downrun end (Rule 3): {', '.join(reason_parts)}.",
-            updates={"trough_price": trough} if trough_updated else {},
-        )
-
-    # ── STATE 4: IDLE_CASH (Rule A — wait for dip to cross -4%, DO NOT buy yet!) ──
+    # --- IDLE_CASH ---
     if state == "IDLE_CASH":
-        ref_price = _reference_price(symbol_record, cfg)
-        if ref_price <= 0:
-            return TradeAction(action="HOLD", state_before=state, state_after=state, reason="Invalid reference price")
-
-        dip_pct = ((ref_price - ltp) / ref_price) * 100.0
-        if dip_pct >= dip_arm_pct:
-            return TradeAction(
-                action="STATE_UPDATE",
-                state_before="IDLE_CASH",
-                state_after="DIP_TRAILING",
-                price=ltp,
-                reason=(
-                    f"Dip Armed (Rule A): crossed -{dip_pct:.2f}% (<= -{dip_arm_pct:.1f}%) below Rs {ref_price:.2f}. "
-                    f"Tracking trough Rs {ltp:.2f} — will buy ONLY after uprally > +{dip_rebound_buy_pct:.1f}% "
-                    f"between {dip_win_start}–{dip_win_end} IST."
-                ),
-                updates={"state": "DIP_TRAILING", "dip_trough_price": ltp},
-            )
-
-        return TradeAction(
-            action="HOLD",
-            state_before=state,
-            state_after=state,
-            price=ltp,
-            reason=f"Watching -{dip_arm_pct:.1f}% dip arm below anchor Rs {ref_price:.2f} (currently {-dip_pct:+.2f}%)",
-        )
-
-    # ── STATE 5: DIP_TRAILING (Rule A — buy ONLY after > +2% uprally, 09:00–10:00 AM IST) ──
-    if state == "DIP_TRAILING":
-        trough = min(float(symbol_record.get("dip_trough_price") or ltp), ltp)
-        rebound_pct = ((ltp - trough) / trough) * 100.0 if trough > 0 else 0.0
-        trough_upd = trough < float(symbol_record.get("dip_trough_price") or float("inf"))
-
-        if rebound_pct > dip_rebound_buy_pct:
+        ref = _reference_price(rec, cfg, today_str)
+        if ref is None:
+            return hold("No valid dated reference/anchor price — dip arm blocked.",
+                        expiry_updates, code="DATA_INVALID")
+        dip_pct = (ref - ltp) / ref * 100.0
+        if dip_pct >= float(cfg["dip_arm_pct"]):
             if not dip_window_ok:
-                return TradeAction(
-                    action="STATE_UPDATE" if trough_upd else "HOLD",
-                    state_before="DIP_TRAILING",
-                    state_after="DIP_TRAILING",
-                    price=ltp,
-                    reason=(
-                        f"Uprally +{rebound_pct:.2f}% ready, BLOCKED outside {dip_win_start}–{dip_win_end} IST window."
-                    ),
-                    updates={"dip_trough_price": trough} if trough_upd else {},
-                )
-            if open_positions_count >= int(cfg.get("max_open_positions", 8)):
-                return TradeAction(
-                    action="HOLD",
-                    state_before=state,
-                    state_after=state,
-                    price=ltp,
-                    reason="Dip rebound ready, but max open positions cap reached.",
-                )
-            if cfg.get("require_indicator_confirm_dip", False) and conviction < int(cfg.get("min_conviction_to_buy", 35)):
-                return TradeAction(
-                    action="HOLD",
-                    state_before=state,
-                    state_after=state,
-                    price=ltp,
-                    reason=f"Dip rebound ready, waiting indicator score ({conviction} < {cfg.get('min_conviction_to_buy', 35)}).",
-                )
+                return hold("Dip level reached outside morning window — not arming.",
+                            expiry_updates, code="OUTSIDE_WINDOW")
+            return hold(f"Dip Armed (Rule A): -{dip_pct:.2f}% below reference Rs {ref:.2f}; "
+                        f"trough Rs {ltp:.2f}.",
+                        {"state": "DIP_TRAILING", "dip_trough_price": ltp, "dip_arm_date": today_str})
+        return hold(f"Watching -{float(cfg['dip_arm_pct']):.1f}% dip below reference Rs {ref:.2f} "
+                    f"(currently {-dip_pct:+.2f}%).", expiry_updates)
 
-            base_cap = float(cfg.get("base_order_capital", 0.0))
-            max_cap = float(cfg.get("max_capital_per_stock", 60000.0))
-            target_cap = base_cap * sizing_mult if cfg.get("use_conviction_sizing", True) else base_cap
-            alloc_cap = min(target_cap, max_cap, max(available_cash, 0.0))
-            buy_price = round(ltp, 2)
-            buy_qty = _max_shares_for_proceeds(alloc_cap, buy_price, include_charges)
+    # --- DIP_TRAILING ---
+    if state == "DIP_TRAILING":
+        ref = _reference_price(rec, cfg, today_str)
+        trough = min(_finite_pos(rec.get("dip_trough_price")) or ltp, ltp)
+        rebound = (ltp - trough) / trough * 100.0
+        if rebound > float(cfg["dip_rebound_buy_pct"]):
+            crossed = prev_tick is None or (prev_tick - trough) / trough * 100.0 <= float(cfg["dip_rebound_buy_pct"])
+            alloc = min(base_cap * sizing_mult if cfg.get("use_conviction_sizing", True) else base_cap,
+                        max_cap, max(0.0, available_cash))
+            blocked = None
+            if not dip_window_ok:
+                blocked = ("OUTSIDE_WINDOW", "Dip rebound ready outside 09:00–10:00 IST window.")
+            elif not crossed:
+                blocked = ("NO_UPWARD_CROSSING", "Dip rebound already exceeded — trough reset.")
+            elif ref is None:
+                blocked = ("DATA_INVALID", "Reference price invalid/expired — dip buy blocked.")
+            else:
+                blocked = buy_blocked(alloc, new_position=True, ceiling=ref)
+            if blocked:
+                # Window expiry: after window, disarm instead of carrying trough.
+                if blocked[0] == "OUTSIDE_WINDOW" and not bypass_time_window:
+                    return hold(blocked[1] + " Disarmed for today.",
+                                {"state": "IDLE_CASH", "dip_trough_price": None, "dip_arm_date": None},
+                                code=blocked[0])
+                return hold(blocked[1], {"dip_trough_price": ltp, "dip_arm_date": today_str}, code=blocked[0])
+            buy_qty = _max_shares_for_proceeds(alloc, exec_price, True)
             if buy_qty <= 0:
-                return TradeAction(
-                    action="HOLD",
-                    state_before=state,
-                    state_after=state,
-                    price=ltp,
-                    reason=f"Dip rebound ready, insufficient cash (Rs {alloc_cap:,.2f} < Rs {buy_price:.2f}).",
-                )
-            charges = estimate_cnc_charges("BUY", buy_price, buy_qty, include_charges)
-            return TradeAction(
-                action="BUY",
-                side="BUY",
-                quantity=buy_qty,
-                price=buy_price,
-                state_before="DIP_TRAILING",
-                state_after="HOLDING",
-                estimated_charges=charges,
-                reason=(
-                    f"Dip-Rebound BUY (Rule A): crossed -{dip_arm_pct:.1f}% then uprally +{rebound_pct:.2f}% "
-                    f"(> +{dip_rebound_buy_pct:.1f}%) from trough Rs {trough:.2f} in {dip_win_start}–{dip_win_end} IST. "
-                    f"Conviction {conviction}/100 ({sizing_mult:.2f}x) -> {buy_qty} sh @ Rs {buy_price:.2f}."
-                ),
-                updates={
-                    "state": "HOLDING",
-                    "avg_entry_price": buy_price,
-                    "last_buy_price": buy_price,
-                    "bought_date": today_str,
-                    "quantity": buy_qty,
-                    "initial_cycle_qty": buy_qty,
-                    "peak_price": None,
-                    "sold_price": None,
-                    "trough_price": None,
-                    "dip_buy_done": False,
-                    "dip_trough_price": None,
-                    "rebuy_mode": None,
-                },
-            )
+                return hold(f"Dip rebound ready but allocation Rs {alloc:,.2f} buys 0 shares.",
+                            {"dip_trough_price": ltp, "dip_arm_date": today_str}, code="INSUFFICIENT_CAPITAL")
+            return buy_action(buy_qty,
+                              f"Dip-Rebound BUY (Rule A): +{rebound:.2f}% from trough Rs {trough:.2f}; "
+                              f"{buy_qty} sh @ Rs {exec_price:.2f}.",
+                              {"initial_cycle_qty": buy_qty, "sold_price": None, "sold_date": None,
+                               "trough_price": None, "dip_buy_done": False, "dip_buy_done_date": None,
+                               "_tranche_source": "DIP_BUY"},
+                              alloc)
+        updates = dict(expiry_updates)
+        if trough < float(rec.get("dip_trough_price") or float("inf")):
+            updates["dip_trough_price"] = trough
+        return hold(f"Tracking dip bottom: trough Rs {trough:.2f}, rebound {rebound:+.2f}% "
+                    f"(>+{float(cfg['dip_rebound_buy_pct']):.1f}% needed).", updates)
 
-        return TradeAction(
-            action="STATE_UPDATE" if trough_upd else "HOLD",
-            state_before="DIP_TRAILING",
-            state_after="DIP_TRAILING",
-            price=ltp,
-            reason=(
-                f"Tracking dip bottom (Rule A): trough Rs {trough:.2f}, rebound {rebound_pct:+.2f}% / >+{dip_rebound_buy_pct:.1f}% needed "
-                f"({dip_win_start}–{dip_win_end} IST)."
-            ),
-            updates={"dip_trough_price": trough} if trough_upd else {},
-        )
-
-    # ── STATE 6: STOPPED_COOLDOWN ─────────────────────────────────────
-    return TradeAction(
-        action="HOLD",
-        state_before=state,
-        state_after=state,
-        price=ltp,
-        reason="Emergency SL cooldown — review chart and click Re-arm to resume trading.",
-    )
+    # STOPPED_COOLDOWN
+    return hold("Emergency SL cooldown — review and re-arm manually.", expiry_updates)

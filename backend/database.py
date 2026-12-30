@@ -6,7 +6,8 @@ import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from backend.config import BOT_MODE, DB_PATH, DEFAULT_RULES, STARTING_PAPER_CASH, now_ist
+from backend.config import BOT_DEMO_SEED, BOT_MODE, DB_PATH, DEFAULT_RULES, STARTING_PAPER_CASH, now_ist, redact_error
+from backend.validation import sanitize_stored_rules, validate_exchange, validate_source, validate_symbol
 
 
 class Database:
@@ -20,8 +21,11 @@ class Database:
         self._seed_defaults()
 
     def _conn(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        conn = sqlite3.connect(self.db_path, check_same_thread=False, timeout=30)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=30000")
+        conn.execute("PRAGMA foreign_keys=ON")
         return conn
 
     def _init_schema(self) -> None:
@@ -61,6 +65,10 @@ class Database:
                     bought_date TEXT,
                     dip_trough_price REAL,
                     rebuy_mode TEXT,
+                    arm_date TEXT, sold_date TEXT, dip_arm_date TEXT, dip_buy_done_date TEXT,
+                    morning_open_date TEXT, prev_close_date TEXT, swing_high_date TEXT,
+                    anchor_date TEXT, anchor_source TEXT, prev_tick_ltp REAL, prev_tick_date TEXT,
+                    cost_basis_price REAL, tranches_json TEXT NOT NULL DEFAULT '[]',
                     rule_overrides TEXT NOT NULL DEFAULT '{}',
                     notes TEXT NOT NULL DEFAULT '',
                     updated_at TEXT NOT NULL
@@ -84,6 +92,8 @@ class Database:
                     is_dip_add INTEGER NOT NULL DEFAULT 0,
                     is_emergency_sl INTEGER NOT NULL DEFAULT 0,
                     updates_json TEXT NOT NULL DEFAULT '{}',
+                    mode TEXT NOT NULL DEFAULT 'PAPER', expires_at TEXT, nonce TEXT,
+                    reserved_cash REAL NOT NULL DEFAULT 0.0, reserved_slot INTEGER NOT NULL DEFAULT 0,
                     status TEXT NOT NULL DEFAULT 'PENDING',
                     created_at TEXT NOT NULL,
                     resolved_at TEXT
@@ -108,7 +118,10 @@ class Database:
                     charges REAL NOT NULL DEFAULT 0.0,
                     net_value REAL NOT NULL,
                     status TEXT NOT NULL,
-                    created_at TEXT NOT NULL
+                    client_order_id TEXT, approval_id INTEGER,
+                    filled_qty INTEGER NOT NULL DEFAULT 0, avg_fill_price REAL,
+                    broker_status TEXT, intent_status TEXT NOT NULL DEFAULT 'FILLED',
+                    created_at TEXT NOT NULL, updated_at TEXT
                 );
 
                 CREATE TABLE IF NOT EXISTS cycles (
@@ -165,12 +178,39 @@ class Database:
                 conn.execute("ALTER TABLE tracked_symbols ADD COLUMN dip_trough_price REAL")
             if "rebuy_mode" not in cols:
                 conn.execute("ALTER TABLE tracked_symbols ADD COLUMN rebuy_mode TEXT")
+            for col, ddl in [
+                ("arm_date","TEXT"),("sold_date","TEXT"),("dip_arm_date","TEXT"),
+                ("dip_buy_done_date","TEXT"),("morning_open_date","TEXT"),
+                ("prev_close_date","TEXT"),("swing_high_date","TEXT"),
+                ("anchor_date","TEXT"),("anchor_source","TEXT"),
+                ("prev_tick_ltp","REAL"),("prev_tick_date","TEXT"),
+                ("cost_basis_price","REAL"),
+                ("tranches_json","TEXT NOT NULL DEFAULT '[]'"),
+            ]:
+                if col not in cols:
+                    conn.execute(f"ALTER TABLE tracked_symbols ADD COLUMN {col} {ddl}")
+            acols = {r["name"] for r in conn.execute("PRAGMA table_info(pending_approvals)").fetchall()}
+            for col, ddl in [("mode","TEXT NOT NULL DEFAULT 'PAPER'"),("expires_at","TEXT"),
+                             ("nonce","TEXT"),("reserved_cash","REAL NOT NULL DEFAULT 0.0"),
+                             ("reserved_slot","INTEGER NOT NULL DEFAULT 0")]:
+                if col not in acols:
+                    conn.execute(f"ALTER TABLE pending_approvals ADD COLUMN {col} {ddl}")
+            ocols = {r["name"] for r in conn.execute("PRAGMA table_info(orders)").fetchall()}
+            for col, ddl in [("client_order_id","TEXT"),("approval_id","INTEGER"),
+                             ("filled_qty","INTEGER NOT NULL DEFAULT 0"),("avg_fill_price","REAL"),
+                             ("broker_status","TEXT"),
+                             ("intent_status","TEXT NOT NULL DEFAULT 'FILLED'"),("updated_at","TEXT")]:
+                if col not in ocols:
+                    conn.execute(f"ALTER TABLE orders ADD COLUMN {col} {ddl}")
+            conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_client ON orders(client_order_id) WHERE client_order_id IS NOT NULL")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_approvals_symbol_status ON pending_approvals(symbol, status)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_orders_created ON orders(created_at)")
             conn.commit()
 
     def _seed_defaults(self) -> None:
         with self._lock, self._conn() as conn:
             defaults = {
-                "mode": BOT_MODE if BOT_MODE in ("PAPER", "LIVE") else "PAPER",
+                "mode": "PAPER",  # LIVE never survives restart; re-arm explicitly
                 "paused": False,
                 "kill_switch": False,
                 "paper_cash": STARTING_PAPER_CASH,
@@ -179,6 +219,9 @@ class Database:
                 "daily_realized_pnl": 0.0,
                 "daily_date": now_ist().strftime("%Y-%m-%d"),
                 "rules": DEFAULT_RULES,
+                "rules_version": 2,
+                "telegram_offset": 0,
+                "rejection_cooldowns": {},
             }
             for key, value in defaults.items():
                 row = conn.execute("SELECT key FROM settings WHERE key = ?", (key,)).fetchone()
@@ -188,9 +231,24 @@ class Database:
                         (key, json.dumps(value)),
                     )
             conn.commit()
+        # Stored rules are untrusted: sanitize, and on legacy version reset
+        # safety-critical values to defaults (base Rs0, approval, caps).
+        stored_rules = self.get_setting("rules", {}) or {}
+        if self.get_setting("rules_version") != 2:
+            safe = dict(DEFAULT_RULES)
+            for k, v in sanitize_stored_rules(stored_rules).items():
+                if k not in ("base_order_capital", "max_capital_per_stock",
+                             "max_open_positions", "max_daily_orders",
+                             "daily_loss_kill_pct", "require_manual_approval"):
+                    safe[k] = v
+            self.set_setting("rules", safe)
+            self.set_setting("rules_version", 2)
+        else:
+            self.set_setting("rules", sanitize_stored_rules(stored_rules))
+        self.set_setting("mode", "PAPER")
 
-        # Seed realistic NSE demo stocks on first run so the dashboard is immediately alive
-        if not self.list_symbols():
+        # Demo seed only when explicitly enabled (paper); never by default. NSE demo stocks on first run so the dashboard is immediately alive
+        if BOT_DEMO_SEED and not self.list_symbols():
             from datetime import timedelta
             now_dt = now_ist()
             ts = now_dt.isoformat()
@@ -200,7 +258,7 @@ class Database:
                 # Portfolio / Holdings (RELIANCE & TCS bought TODAY = Scenario 1 eligible!)
                 {
                     "symbol": "RELIANCE",
-                    "source": "PORTFOLIO",
+                    "source": "DEMO",
                     "sector": "Energy & Retail",
                     "state": "HOLDING",
                     "avg_entry_price": 1240.00,
@@ -215,7 +273,7 @@ class Database:
                 },
                 {
                     "symbol": "TCS",
-                    "source": "PORTFOLIO",
+                    "source": "DEMO",
                     "sector": "IT Services",
                     "state": "UPRUN_TRAILING",
                     "avg_entry_price": 3880.00,
@@ -231,7 +289,7 @@ class Database:
                 },
                 {
                     "symbol": "INFY",
-                    "source": "PORTFOLIO",
+                    "source": "DEMO",
                     "sector": "IT Services",
                     "state": "DOWNRUN_WAITING",
                     "avg_entry_price": 1680.00,
@@ -251,7 +309,7 @@ class Database:
                 # HDFCBANK bought 1 week ago (Scenario 2: multi-day move >1 day -> blocked!)
                 {
                     "symbol": "HDFCBANK",
-                    "source": "PORTFOLIO",
+                    "source": "DEMO",
                     "sector": "Banking",
                     "state": "HOLDING",
                     "avg_entry_price": 1600.00,
@@ -264,10 +322,10 @@ class Database:
                     "swing_high": 1695.00,
                     "ltp": 1688.00,
                 },
-                # Watchlist (waiting in cash for -5% morning dip entries)
+                # Watchlist (waiting in cash for -4% morning dip entries)
                 {
                     "symbol": "TATAMOTORS",
-                    "source": "WATCHLIST",
+                    "source": "DEMO",
                     "sector": "Auto",
                     "state": "IDLE_CASH",
                     "avg_entry_price": None,
@@ -280,7 +338,7 @@ class Database:
                 },
                 {
                     "symbol": "SBIN",
-                    "source": "WATCHLIST",
+                    "source": "DEMO",
                     "sector": "Banking",
                     "state": "IDLE_CASH",
                     "avg_entry_price": None,
@@ -293,7 +351,7 @@ class Database:
                 },
                 {
                     "symbol": "ICICIBANK",
-                    "source": "WATCHLIST",
+                    "source": "DEMO",
                     "sector": "Banking",
                     "state": "IDLE_CASH",
                     "avg_entry_price": None,
@@ -306,7 +364,7 @@ class Database:
                 },
                 {
                     "symbol": "ITC",
-                    "source": "WATCHLIST",
+                    "source": "DEMO",
                     "sector": "FMCG",
                     "state": "IDLE_CASH",
                     "avg_entry_price": None,
@@ -320,7 +378,7 @@ class Database:
                 # Dynamic Scanner Picks
                 {
                     "symbol": "TRENT",
-                    "source": "SCANNER",
+                    "source": "DEMO_SCANNER",
                     "sector": "Retail",
                     "state": "IDLE_CASH",
                     "avg_entry_price": None,
@@ -333,7 +391,7 @@ class Database:
                 },
                 {
                     "symbol": "HAL",
-                    "source": "SCANNER",
+                    "source": "DEMO_SCANNER",
                     "sector": "Defence",
                     "state": "IDLE_CASH",
                     "avg_entry_price": None,
@@ -345,9 +403,22 @@ class Database:
                     "ltp": 4145.00,
                 },
             ]
+            demo_cost = 0.0
             for s in seed_stocks:
                 s["updated_at"] = ts
+                s.setdefault("morning_open_date", today_str)
+                s.setdefault("swing_high_date", today_str)
+                if s.get("state") == "UPRUN_TRAILING":
+                    s.setdefault("arm_date", today_str)
+                if s.get("state") == "DOWNRUN_WAITING":
+                    s.setdefault("sold_date", today_str)
+                    s.setdefault("rebuy_mode", "PEAK_TRAIL")
+                if s.get("quantity") and s.get("avg_entry_price"):
+                    demo_cost += s["quantity"] * s["avg_entry_price"]
                 self.upsert_symbol(s)
+            # Holdings are not free: paper cash is reduced by their cost so
+            # equity/proceeds are not double-counted.
+            self.set_setting("paper_cash", round(STARTING_PAPER_CASH - demo_cost, 2))
 
             # Seed one open cycle for INFY matching its DOWNRUN_WAITING state
             with self._lock, self._conn() as conn:
@@ -424,16 +495,14 @@ class Database:
             conn.commit()
 
     def get_rules(self) -> Dict[str, Any]:
-        stored = self.get_setting("rules", {}) or {}
-        merged = dict(DEFAULT_RULES)
-        merged.update(stored)
-        return merged
+        return sanitize_stored_rules(self.get_setting("rules", {}) or {})
 
-    def update_rules(self, patch: Dict[str, Any]) -> Dict[str, Any]:
-        rules = self.get_rules()
-        for k, v in patch.items():
-            if k in DEFAULT_RULES:
-                rules[k] = v
+    def update_rules(self, patch: Dict[str, Any], confirm_weakening: bool = False) -> Dict[str, Any]:
+        from backend.validation import validate_rule_patch
+        clean, _weak = validate_rule_patch(patch, self.get_rules(),
+                                           confirm_weakening=confirm_weakening)
+        rules = {**self.get_rules(), **clean}
+        rules = sanitize_stored_rules(rules)
         self.set_setting("rules", rules)
         return rules
 
@@ -450,6 +519,10 @@ class Database:
         d["enabled"] = bool(d["enabled"])
         d["dip_buy_done"] = bool(d.get("dip_buy_done", 0))
         d["rule_overrides"] = json.loads(d["rule_overrides"] or "{}")
+        try:
+            d["tranches"] = json.loads(d.get("tranches_json") or "[]")
+        except Exception:
+            d["tranches"] = []
         return d
 
     def list_symbols(self, source: Optional[str] = None) -> List[Dict[str, Any]]:
@@ -476,8 +549,28 @@ class Database:
             return self._row_to_symbol(row) if row else None
 
     def upsert_symbol(self, data: Dict[str, Any]) -> Dict[str, Any]:
-        sym = data["symbol"].upper()
+        sym = validate_symbol(str(data["symbol"]))
+        with self._lock:
+            return self._upsert_symbol_locked(sym, data)
+
+    def _upsert_symbol_locked(self, sym: str, data: Dict[str, Any]) -> Dict[str, Any]:
         existing = self.get_symbol(sym) or {}
+        if data.get("exchange") is not None:
+            validate_exchange(str(data["exchange"]))
+        if data.get("source") is not None:
+            validate_source(str(data["source"]))
+        if data.get("state") is not None and data["state"] not in (
+                "HOLDING", "UPRUN_TRAILING", "DOWNRUN_WAITING", "DIP_TRAILING",
+                "IDLE_CASH", "STOPPED_COOLDOWN"):
+            raise ValueError(f"unknown state {data['state']!r}")
+        for num_key in ("avg_entry_price", "prev_close", "morning_open", "swing_high",
+                        "ltp", "peak_price", "sold_price", "trough_price",
+                        "anchor_buy_price", "cost_basis_price"):
+            v = data.get(num_key)
+            if v is not None and (not isinstance(v, (int, float)) or v != v or v in (float("inf"), float("-inf")) or v < 0):
+                raise ValueError(f"invalid {num_key}")
+        if data.get("quantity") is not None and int(data["quantity"]) < 0:
+            raise ValueError("quantity must be >= 0")
         now = now_ist().isoformat()
         overrides = data.get("rule_overrides", existing.get("rule_overrides", {}))
         if isinstance(overrides, str):
@@ -512,6 +605,19 @@ class Database:
             "bought_date": data.get("bought_date", existing.get("bought_date")),
             "dip_trough_price": data.get("dip_trough_price", existing.get("dip_trough_price")),
             "rebuy_mode": data.get("rebuy_mode", existing.get("rebuy_mode")),
+            "arm_date": data.get("arm_date", existing.get("arm_date")),
+            "sold_date": data.get("sold_date", existing.get("sold_date")),
+            "dip_arm_date": data.get("dip_arm_date", existing.get("dip_arm_date")),
+            "dip_buy_done_date": data.get("dip_buy_done_date", existing.get("dip_buy_done_date")),
+            "morning_open_date": data.get("morning_open_date", existing.get("morning_open_date")),
+            "prev_close_date": data.get("prev_close_date", existing.get("prev_close_date")),
+            "swing_high_date": data.get("swing_high_date", existing.get("swing_high_date")),
+            "anchor_date": data.get("anchor_date", existing.get("anchor_date")),
+            "anchor_source": data.get("anchor_source", existing.get("anchor_source")),
+            "prev_tick_ltp": data.get("prev_tick_ltp", existing.get("prev_tick_ltp")),
+            "prev_tick_date": data.get("prev_tick_date", existing.get("prev_tick_date")),
+            "cost_basis_price": data.get("cost_basis_price", existing.get("cost_basis_price", avg_entry)),
+            "tranches_json": json.dumps(data.get("tranches", existing.get("tranches", []))),
             "rule_overrides": json.dumps(overrides),
             "notes": data.get("notes", existing.get("notes", "")),
             "updated_at": now,
@@ -529,8 +635,13 @@ class Database:
         return self.get_symbol(sym) or {}
 
     def delete_symbol(self, symbol: str) -> bool:
+        sym = symbol.upper()
         with self._lock, self._conn() as conn:
-            cur = conn.execute("DELETE FROM tracked_symbols WHERE symbol = ?", (symbol.upper(),))
+            conn.execute("UPDATE pending_approvals SET status='CANCELLED', resolved_at=? "
+                         "WHERE symbol=? AND status='PENDING'", (now_ist().isoformat(), sym))
+            conn.execute("UPDATE cycles SET status='CLOSED_MANUAL', completed_at=? "
+                         "WHERE symbol=? AND status='OPEN_REBUY'", (now_ist().isoformat(), sym))
+            cur = conn.execute("DELETE FROM tracked_symbols WHERE symbol = ?", (sym,))
             conn.commit()
             return cur.rowcount > 0
 
@@ -542,8 +653,10 @@ class Database:
                 INSERT INTO orders (
                     order_ref, broker_order_id, mode, symbol, exchange, side, order_type,
                     product, quantity, price, trigger_reason, state_before, state_after,
-                    gross_value, charges, net_value, status, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    gross_value, charges, net_value, status, client_order_id,
+                    approval_id, filled_qty, avg_fill_price, broker_status,
+                    intent_status, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     order["order_ref"],
@@ -563,11 +676,49 @@ class Database:
                     float(order.get("charges", 0.0)),
                     float(order["net_value"]),
                     order.get("status", "FILLED"),
+                    order.get("client_order_id"),
+                    order.get("approval_id"),
+                    int(order.get("filled_qty", 0)),
+                    order.get("avg_fill_price"),
+                    order.get("broker_status"),
+                    order.get("intent_status", "FILLED"),
                     order.get("created_at", now_ist().isoformat()),
+                    now_ist().isoformat(),
                 ),
             )
             conn.commit()
         return order
+
+    def update_order(self, order_ref: str, **fields: Any) -> None:
+        allowed = {"broker_order_id", "status", "filled_qty", "avg_fill_price",
+                   "broker_status", "intent_status", "gross_value", "charges", "net_value"}
+        sets = {k: v for k, v in fields.items() if k in allowed}
+        if not sets:
+            return
+        sets["updated_at"] = now_ist().isoformat()
+        sql = ", ".join(f"{k} = ?" for k in sets)
+        with self._lock, self._conn() as conn:
+            conn.execute(f"UPDATE orders SET {sql} WHERE order_ref = ?",
+                         [*sets.values(), order_ref])
+            conn.commit()
+
+    def get_order(self, order_ref: str) -> Optional[Dict[str, Any]]:
+        with self._lock, self._conn() as conn:
+            row = conn.execute("SELECT * FROM orders WHERE order_ref = ?", (order_ref,)).fetchone()
+            return dict(row) if row else None
+
+    def orders_today_count(self, mode: Optional[str] = None) -> int:
+        today = now_ist().strftime("%Y-%m-%d")
+        with self._lock, self._conn() as conn:
+            if mode:
+                row = conn.execute(
+                    "SELECT COUNT(*) c FROM orders WHERE substr(created_at,1,10)=? AND mode=? "
+                    "AND intent_status NOT IN ('REJECTED','CANCELLED')", (today, mode)).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT COUNT(*) c FROM orders WHERE substr(created_at,1,10)=? "
+                    "AND intent_status NOT IN ('REJECTED','CANCELLED')", (today,)).fetchone()
+            return int(row["c"])
 
     def list_orders(self, limit: int = 100) -> List[Dict[str, Any]]:
         with self._lock, self._conn() as conn:
@@ -615,7 +766,8 @@ class Database:
     def update_open_cycle_trough(self, symbol: str, trough_price: float) -> None:
         with self._lock, self._conn() as conn:
             conn.execute(
-                "UPDATE cycles SET trough_price = ? WHERE symbol = ? AND status = 'OPEN_REBUY'",
+                "UPDATE cycles SET trough_price = ? WHERE id = (SELECT id FROM cycles "
+                "WHERE symbol = ? AND status = 'OPEN_REBUY' ORDER BY id DESC LIMIT 1)",
                 (trough_price, symbol.upper()),
             )
             conn.commit()
@@ -679,13 +831,17 @@ class Database:
         details: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         ts = now_ist().isoformat()
-        det = details or {}
+        message = redact_error(message, limit=1000)
+        det = {k: (redact_error(v, limit=500) if isinstance(v, str) else v)
+               for k, v in (details or {}).items()}
         with self._lock, self._conn() as conn:
             conn.execute(
                 "INSERT INTO events (level, category, symbol, message, details, created_at) "
                 "VALUES (?, ?, ?, ?, ?, ?)",
                 (level.upper(), category.upper(), symbol.upper() if symbol else None, message, json.dumps(det), ts),
             )
+            conn.execute("DELETE FROM events WHERE id NOT IN "
+                         "(SELECT id FROM events ORDER BY id DESC LIMIT 2000)")
             conn.commit()
         return {"level": level.upper(), "category": category.upper(), "symbol": symbol, "message": message, "details": det, "created_at": ts}
 
@@ -749,8 +905,9 @@ class Database:
                 INSERT INTO pending_approvals (
                     symbol, side, action_type, quantity, price, limit_price,
                     gross_value, charges, net_value, reason, state_before, state_after,
-                    is_rebuy, is_dip_add, is_emergency_sl, updates_json, status, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?)
+                    is_rebuy, is_dip_add, is_emergency_sl, updates_json, mode,
+                    expires_at, nonce, reserved_cash, reserved_slot, status, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?)
                 """,
                 (
                     data["symbol"].upper(),
@@ -769,6 +926,11 @@ class Database:
                     1 if data.get("is_dip_add") else 0,
                     1 if data.get("is_emergency_sl") else 0,
                     json.dumps(data.get("updates") or {}),
+                    data.get("mode", "PAPER"),
+                    data.get("expires_at"),
+                    data.get("nonce"),
+                    float(data.get("reserved_cash", 0.0)),
+                    1 if data.get("reserved_slot") else 0,
                     ts,
                 ),
             )
@@ -796,13 +958,61 @@ class Database:
                 ).fetchall()
             return [self._row_to_approval(r) for r in rows]
 
+    def claim_pending_approval(self, approval_id: int) -> Optional[Dict[str, Any]]:
+        """Atomic PENDING -> EXECUTING claim; None if already claimed/resolved."""
+        with self._lock, self._conn() as conn:
+            cur = conn.execute(
+                "UPDATE pending_approvals SET status='EXECUTING' WHERE id=? AND status='PENDING'",
+                (approval_id,))
+            conn.commit()
+            if cur.rowcount != 1:
+                return None
+            row = conn.execute("SELECT * FROM pending_approvals WHERE id = ?", (approval_id,)).fetchone()
+            return self._row_to_approval(row)
+
+    def expire_pending_approvals(self, now_iso: Optional[str] = None,
+                                 symbol: Optional[str] = None,
+                                 except_emergency: bool = False) -> int:
+        now_iso = now_iso or now_ist().isoformat()
+        with self._lock, self._conn() as conn:
+            sql = ("UPDATE pending_approvals SET status='EXPIRED', resolved_at=? "
+                   "WHERE status='PENDING' AND expires_at IS NOT NULL AND expires_at <= ?")
+            params: list = [now_iso, now_iso]
+            if symbol:
+                sql += " AND symbol = ?"; params.append(symbol.upper())
+            if except_emergency:
+                sql += " AND is_emergency_sl = 0"
+            cur = conn.execute(sql, params)
+            conn.commit()
+            return cur.rowcount
+
+    def cancel_pending_approvals(self, symbol: Optional[str] = None,
+                                 except_id: Optional[int] = None,
+                                 only_lower_priority: bool = False) -> int:
+        with self._lock, self._conn() as conn:
+            sql = ("UPDATE pending_approvals SET status='CANCELLED', resolved_at=? "
+                   "WHERE status='PENDING'")
+            params: list = [now_ist().isoformat()]
+            if symbol:
+                sql += " AND symbol = ?"; params.append(symbol.upper())
+            if except_id:
+                sql += " AND id != ?"; params.append(except_id)
+            if only_lower_priority:
+                sql += " AND is_emergency_sl = 0"
+            cur = conn.execute(sql, params)
+            conn.commit()
+            return cur.rowcount
+
     def resolve_pending_approval(self, approval_id: int, status: str) -> Optional[Dict[str, Any]]:
         with self._lock, self._conn() as conn:
-            conn.execute(
-                "UPDATE pending_approvals SET status = ?, resolved_at = ? WHERE id = ?",
+            cur = conn.execute(
+                "UPDATE pending_approvals SET status = ?, resolved_at = ? "
+                "WHERE id = ? AND status IN ('PENDING','EXECUTING')",
                 (status.upper(), now_ist().isoformat(), approval_id),
             )
             conn.commit()
+            if cur.rowcount != 1:
+                return None
             row = conn.execute("SELECT * FROM pending_approvals WHERE id = ?", (approval_id,)).fetchone()
             return self._row_to_approval(row) if row else None
 

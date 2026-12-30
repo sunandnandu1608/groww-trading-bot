@@ -1,0 +1,4 @@
+-r requirements.txt
+# Live Groww execution only (install on the static-IP server, not for tests):
+growwapi
+pyotp==2.9.0

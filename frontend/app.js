@@ -48,11 +48,15 @@
     toastTimer = setTimeout(() => el.classList.remove("show"), 3200);
   };
 
+  const apiToken = () => sessionStorage.getItem("botApiToken") || "";
   async function api(path, opts = {}) {
-    const res = await fetch(path, {
-      headers: { "Content-Type": "application/json" },
-      ...opts,
-    });
+    const headers = { "Content-Type": "application/json", ...(opts.headers || {}) };
+    if (apiToken()) headers.Authorization = `Bearer ${apiToken()}`;
+    const res = await fetch(path, { ...opts, headers });
+    if (res.status === 401) {
+      const tok = window.prompt("API token required (BOT_API_TOKEN):");
+      if (tok) { sessionStorage.setItem("botApiToken", tok); return api(path, opts); }
+    }
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.detail || `Request failed (${res.status})`);
     return data;
@@ -253,7 +257,7 @@
   // ── WebSocket Connection ──────────────────────────────────
   function connectWS() {
     const proto = location.protocol === "https:" ? "wss" : "ws";
-    ws = new WebSocket(`${proto}://${location.host}/ws/live`);
+    ws = new WebSocket(`${proto}://${location.host}/ws/live`, apiToken() ? [`token.${apiToken()}`] : undefined);
     ws.onopen = () => {
       $("wsText").textContent = "Live Feed";
       $("wsChip").classList.add("pill-emerald");
@@ -358,7 +362,7 @@
       return `<div class="index-card ${flash}">
         <div class="idx-top">
           <span class="idx-name">${escapeHtml(idx.symbol)}</span>
-          <span class="idx-exch">${idx.exchange}</span>
+          <span class="idx-exch">${escapeHtml(idx.exchange)}</span>
         </div>
         <div class="idx-mid">
           <span class="idx-val mono">${fmtNum(idx.value, 2)}</span>
@@ -390,11 +394,13 @@
       <div class="approval-card">
         <div class="approval-card-info">
           <div class="approval-card-title">
-            <span class="badge b-${a.side}">${a.side}</span>
+            <span class="badge b-${escapeHtml(a.side)}">${escapeHtml(a.side)}</span>
             <strong>${escapeHtml(a.symbol)}</strong>
             <span class="badge b-src">${escapeHtml(a.action_type.replaceAll("_", " "))}</span>
             <span class="mono">${a.quantity} sh @ ${fmtINR(a.price)} (Limit ${fmtINR(a.limit_price)})</span>
             <span class="mono muted">Net ${fmtINR(a.net_value)} · Chg ${fmtINR(a.charges)}</span>
+            <span class="badge ${a.mode === "LIVE" ? "b-SELL" : "b-src"}">${escapeHtml(a.mode || "PAPER")}</span>
+            <span class="mono muted">Expires ${escapeHtml(a.expires_at || "")}</span>
           </div>
           <div class="approval-card-reason">${escapeHtml(a.reason)}</div>
         </div>
@@ -407,6 +413,8 @@
 
     $("approvalList").querySelectorAll("[data-approve]").forEach((b) => {
       b.onclick = async () => {
+        const a = items.find((x) => String(x.id) === b.dataset.approve);
+        if (!window.confirm(`[${a?.mode || "PAPER"}] Approve ${a?.side} ${a?.quantity} ${a?.symbol} @ ${fmtINR(a?.price)} (limit ${fmtINR(a?.limit_price)})?`)) return;
         try {
           const r = await api(`/api/approvals/${b.dataset.approve}/approve`, { method: "POST" });
           toast(r.message);
@@ -466,7 +474,7 @@
     const denom = Math.max(segments.reduce((acc, x) => acc + x.val, 0), 1);
 
     $("allocBar").innerHTML = segments.map((seg) =>
-      `<div class="alloc-seg" style="width:${(seg.val / denom) * 100}%;background:${seg.color};" title="${seg.label}: ${fmtINR(seg.val, 0)} (${((seg.val / denom) * 100).toFixed(1)}%)"></div>`
+      `<div class="alloc-seg" style="width:${(seg.val / denom) * 100}%;background:${seg.color};" title="${escapeHtml(seg.label)}: ${fmtINR(seg.val, 0)} (${((seg.val / denom) * 100).toFixed(1)}%)"></div>`
     ).join("");
     $("allocLegend").innerHTML = segments.map((seg) =>
       `<span class="alloc-item"><span class="alloc-dot" style="background:${seg.color};"></span>${escapeHtml(seg.label)} <strong class="mono">${((seg.val / denom) * 100).toFixed(1)}%</strong></span>`
@@ -536,9 +544,9 @@
   }
 
   function renderStockSections() {
-    const allOwned = snapshot.symbols.filter((s) => s.source === "PORTFOLIO" || s.quantity > 0);
+    const allOwned = snapshot.symbols.filter((s) => s.source === "PORTFOLIO" || s.source === "DEMO" || s.quantity > 0);
     const allWatch = snapshot.symbols.filter((s) => s.source === "WATCHLIST" && s.quantity <= 0);
-    const allScan = snapshot.symbols.filter((s) => s.source === "SCANNER" && s.quantity <= 0);
+    const allScan = snapshot.symbols.filter((s) => (s.source === "SCANNER" || s.source === "DEMO_SCANNER") && s.quantity <= 0);
 
     const owned = allOwned.filter(matchesFilter);
     const watch = allWatch.filter(matchesFilter);
@@ -759,12 +767,15 @@
     });
     document.querySelectorAll("[data-sell]").forEach((b) => {
       b.onclick = async () => {
+        const s = snapshot.symbols.find((x) => x.symbol === b.dataset.sell);
+        if (!window.confirm(`[${snapshot.mode}] Sell ALL ${s?.quantity} ${b.dataset.sell} @ ${fmtINR(s?.ltp)}?`)) return;
         try { const r = await api(`/api/symbols/${b.dataset.sell}/sell`, { method: "POST" }); toast(r.message); }
         catch (e) { toast(e.message, true); }
       };
     });
     document.querySelectorAll("[data-remove]").forEach((b) => {
       b.onclick = async () => {
+        if (!window.confirm(`Remove ${b.dataset.remove} from tracking?`)) return;
         try { await api(`/api/symbols/${b.dataset.remove}`, { method: "DELETE" }); toast(`Removed ${b.dataset.remove}.`); }
         catch (e) { toast(e.message, true); }
       };
@@ -788,7 +799,7 @@
   function renderIndicatorsTab() {
     const owned = snapshot.symbols.filter((s) => s.source === "PORTFOLIO" || s.quantity > 0);
     const watch = snapshot.symbols.filter((s) => s.source === "WATCHLIST" && s.quantity <= 0);
-    const scan = snapshot.symbols.filter((s) => s.source === "SCANNER" && s.quantity <= 0);
+    const scan = snapshot.symbols.filter((s) => (s.source === "SCANNER" || s.source === "DEMO_SCANNER") && s.quantity <= 0);
 
     const renderGroup = (arr) => arr.map((s) =>
       `<button class="pick-chip ${s.symbol === selectedSymbol ? "active" : ""}" data-pick="${escapeHtml(s.symbol)}">
@@ -849,7 +860,7 @@
       { k: "Trough / Re-buy Trigger", v: lv.rebuy_trigger_price ? `${fmtINR(s.trough_price)} → ${fmtINR(lv.rebuy_trigger_price)}` : (lv.dip_rebound_trigger_price ? fmtINR(lv.dip_rebound_trigger_price) : "—") },
       { k: "Charge-Safe Discount Re-buy", v: lv.morning_rebuy_inr_price ? fmtINR(lv.morning_rebuy_inr_price) : "—" },
     ];
-    $("inspLevels").innerHTML = levelCells.map((c) => `<div class="level-cell"><div class="k">${c.k}</div><div class="v">${c.v}</div></div>`).join("");
+    $("inspLevels").innerHTML = levelCells.map((c) => `<div class="level-cell"><div class="k">${escapeHtml(c.k)}</div><div class="v">${escapeHtml(c.v)}</div></div>`).join("");
 
     // Conviction Gauge
     const ind = s.indicators || {};
@@ -1263,28 +1274,42 @@
       else if (el.type === "number") patch[k] = parseFloat(el.value);
       else patch[k] = el.value;
     });
+    if (Object.values(patch).some((v) => typeof v === "number" && !Number.isFinite(v))) {
+      return toast("Rule values must be valid numbers.", true);
+    }
     try {
-      await api("/api/rules", { method: "POST", body: JSON.stringify(patch) });
+      await api("/api/rules", { method: "POST", body: JSON.stringify({ patch }) });
       rulesFormDirty = false;
       toast("Strategy rules saved & live.");
-    } catch (e) { toast(e.message, true); }
+    } catch (e) {
+      if (/confirm/i.test(e.message) && window.confirm(`${e.message}\n\nApply safety-weakening change?`)) {
+        try {
+          await api("/api/rules", { method: "POST", body: JSON.stringify({ patch, confirm_weakening: true }) });
+          rulesFormDirty = false;
+          toast("Strategy rules saved & live.");
+        } catch (e2) { toast(e2.message, true); }
+      } else toast(e.message, true);
+    }
   };
 
-  async function submitNaturalRule(applyNow) {
+  async function submitNaturalRule(applyNow, confirmWeakening = false) {
     const text = $("nlRuleInput").value.trim();
     if (!text) return;
     try {
-      const res = await api("/api/rules/parse", { method: "POST", body: JSON.stringify({ text, apply_now: applyNow }) });
+      const res = await api("/api/rules/parse", { method: "POST", body: JSON.stringify({ text, apply_now: applyNow, confirm_weakening: confirmWeakening }) });
       const box = $("rulePreviewBox");
       box.style.display = "flex";
       box.className = "rule-preview" + (res.understood ? "" : " error");
-      box.innerHTML = `<div><strong>${applyNow && res.understood ? "Rule Applied:" : "Preview:"}</strong> ${escapeHtml(res.summary)}</div>` +
-        (!applyNow && res.understood
-          ? `<button class="btn btn-primary btn-sm" id="btnConfirmParsed">Confirm Apply</button>`
+      box.innerHTML = `<div><strong>${res.applied ? "Rule Applied:" : "Preview:"}</strong> ${escapeHtml(res.summary)}</div>` +
+        (!res.applied && res.understood
+          ? `<button class="btn btn-primary btn-sm" id="btnConfirmParsed">Confirm Apply${res.weakening ? " (safety-weakening)" : ""}</button>`
           : `<button class="btn btn-sm" id="btnDismissPreview">Dismiss</button>`);
-      if ($("btnConfirmParsed")) $("btnConfirmParsed").onclick = () => submitNaturalRule(true);
+      if ($("btnConfirmParsed")) $("btnConfirmParsed").onclick = () => {
+        if (res.weakening && !window.confirm("This weakens a safety rule. Apply anyway?")) return;
+        submitNaturalRule(true, !!res.weakening);
+      };
       if ($("btnDismissPreview")) $("btnDismissPreview").onclick = () => { box.style.display = "none"; };
-      if (applyNow && res.understood) {
+      if (res.applied) {
         $("nlRuleInput").value = "";
         rulesFormDirty = false;
         toast("Custom rule applied!");
@@ -1293,7 +1318,7 @@
   }
 
   $("btnPreviewRule").onclick = () => submitNaturalRule(false);
-  $("btnApplyRule").onclick = () => submitNaturalRule(true);
+  $("btnApplyRule").onclick = () => submitNaturalRule(false); // always preview first
   $("nlRuleInput").addEventListener("keydown", (e) => { if (e.key === "Enter") submitNaturalRule(false); });
   document.querySelectorAll(".chip-btn[data-rule]").forEach((btn) => {
     btn.onclick = () => { $("nlRuleInput").value = btn.dataset.rule; submitNaturalRule(false); };
@@ -1396,6 +1421,8 @@
   // Inspector actions
   $("btnInspSell").onclick = async () => {
     if (!selectedSymbol) return;
+    const s = snapshot?.symbols.find((x) => x.symbol === selectedSymbol);
+    if (!window.confirm(`[${snapshot?.mode}] Sell ALL ${s?.quantity} ${selectedSymbol} @ ${fmtINR(s?.ltp)}?`)) return;
     try { toast((await api(`/api/symbols/${selectedSymbol}/sell`, { method: "POST" })).message); }
     catch (e) { toast(e.message, true); }
   };
@@ -1406,6 +1433,7 @@
   };
   $("btnInspDelete").onclick = async () => {
     if (!selectedSymbol) return;
+    if (!window.confirm(`Remove ${selectedSymbol} from tracking? Pending approvals will be cancelled.`)) return;
     await api(`/api/symbols/${selectedSymbol}`, { method: "DELETE" });
     toast(`Removed ${selectedSymbol}.`);
     selectedSymbol = null;
@@ -1453,7 +1481,7 @@
       $("btTradesTbody").innerHTML = res.trades.map((t) => `
         <tr>
           <td class="mono">${t.t}</td>
-          <td><span class="badge b-${t.side}">${t.side}</span></td>
+          <td><span class="badge b-${escapeHtml(t.side)}">${escapeHtml(t.side)}</span></td>
           <td class="mono">${fmtINR(t.price)}</td>
           <td class="mono">${t.qty}</td>
           <td class="mono ${t.extra_shares > 0 ? "pos" : ""}">${t.side === "REBUY" ? `+${t.extra_shares}` : "—"}</td>
@@ -1504,8 +1532,13 @@
     showSetupMsg(r.message, r.ok);
   };
   $("btnSyncHoldings").onclick = async () => {
-    try { const r = await api("/api/groww/sync-holdings", { method: "POST" }); showSetupMsg(r.message, true); toast(r.message); }
-    catch (e) { showSetupMsg(e.message, false); }
+    try {
+      const prev = await api("/api/groww/sync-holdings", { method: "POST", body: JSON.stringify({ confirm: false }) });
+      showSetupMsg(prev.message, true);
+      if (!window.confirm(`${prev.message}\n\nApply this sync?`)) return;
+      const r = await api("/api/groww/sync-holdings", { method: "POST", body: JSON.stringify({ confirm: true }) });
+      showSetupMsg(r.message, true); toast(r.message);
+    } catch (e) { showSetupMsg(e.message, false); }
   };
   $("btnStartFeed").onclick = async () => {
     try { const r = await api("/api/groww/feed/start", { method: "POST" }); showSetupMsg(r.message, true); toast(r.message); }
@@ -1521,7 +1554,8 @@
   };
   $("btnModePaper").onclick = () => api("/api/control", { method: "POST", body: JSON.stringify({ mode: "PAPER" }) }).then(() => toast("Mode set to PAPER SIM."));
   $("btnModeLive").onclick = async () => {
-    try { await api("/api/control", { method: "POST", body: JSON.stringify({ mode: "LIVE" }) }); toast("Switched to LIVE Groww mode!"); }
+    if (!window.confirm("Switch to LIVE Groww mode? Real orders can be placed after your approval.")) return;
+    try { await api("/api/control", { method: "POST", body: JSON.stringify({ mode: "LIVE", confirm_live: true }) }); toast("Switched to LIVE Groww mode!"); }
     catch (e) { toast(e.message, true); }
   };
   $("btnResetCash").onclick = () => api("/api/control", { method: "POST", body: JSON.stringify({ reset_paper_cash: 500000 }) }).then(() => toast("Paper cash reset to ₹5,00,000."));

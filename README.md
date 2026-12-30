@@ -42,7 +42,7 @@ python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 cp .env.example .env
 pytest -q
-uvicorn backend.main:app --host 0.0.0.0 --port 8000
+uvicorn backend.main:app --host 127.0.0.1 --port 8000  # loopback by default; see Security
 ```
 
 Open `http://localhost:8000` in your browser.
@@ -56,3 +56,30 @@ Open `http://localhost:8000` in your browser.
 5. Use the **Groww API & SEBI Setup** tab to click **Test Connection**, **↻ Sync Holdings**, **Start GrowwFeed WS**, and **Test Telegram Alert**.
 
 > **Disclaimer:** Automated trading carries financial risk and does not guarantee profits. Test thoroughly in Paper mode and Backtester before risking real capital.
+
+
+## Security & safety notes (post-review fixes)
+
+- **Bind loopback / VPN only.** Default `BOT_HOST=127.0.0.1`. If you expose the
+  dashboard beyond loopback, set a strong `BOT_API_TOKEN` (required for LIVE);
+  the frontend prompts for it and stores it in `sessionStorage` only. There is
+  no CORS `*`; API docs are off unless `BOT_ENABLE_DOCS=true`.
+- **Manual approval is a hard invariant** — it cannot be disabled via API,
+  natural-language rules, or stored DB rules. Approvals expire after
+  `APPROVAL_EXPIRY_MINUTES` (default 5), are bound to PAPER/LIVE mode, and are
+  revalidated (fresh price vs approved limit, caps, cash, quantity) at execution.
+- **Base order capital is Rs 0** by default: no fresh-capital buys. Sells and
+  proceeds-funded re-buys (capped at Rs 60,000/stock) remain possible. LIVE
+  fresh-capital buys additionally need a verified broker funds source, which is
+  not wired up — they are blocked rather than guessed.
+- **Demo data is opt-in** (`BOT_DEMO_SEED=true`, paper only, source `DEMO`).
+  Simulator/scanner data never drives LIVE orders; LIVE signals need a fresh
+  broker price (`LIVE_PRICE_MAX_AGE_SEC`).
+- **LIVE gating:** connected Groww client, holdings sync confirmed via diff
+  preview, no demo symbols, no ambiguous orders, and egress IP matching
+  `GROWW_EXPECTED_STATIC_IP` (checked via an external IP-echo service; failure
+  blocks LIVE). Unknown/open broker order status pauses trading for manual
+  reconciliation — the bot never blind-retries.
+- Morning windows configured 09:00-10:00 IST take effect 09:15-10:00 (NSE open)
+  on trading days; set `BOT_HOLIDAYS` for exchange holidays.
+- Paper P&L is indicative (simulated fills at signal price).

@@ -8,8 +8,20 @@ from backend.rule_parser import parse_natural_rule
 from backend.strategy import evaluate_symbol
 
 
+def _today() -> str:
+    from backend.config import now_ist
+    return now_ist().strftime("%Y-%m-%d")
+
+
 def _base_holding(avg_entry: float = 1000.0, qty: int = 20, prev_close: float = 1000.0) -> dict:
     return {
+        "bought_date": _today(),
+        "morning_open_date": _today(),
+        "swing_high_date": _today(),
+        "arm_date": _today(),
+        "anchor_date": _today(),
+        "anchor_source": "MANUAL",
+        "cost_basis_price": avg_entry,
         "symbol": "RELIANCE",
         "enabled": True,
         "state": "HOLDING",
@@ -19,8 +31,8 @@ def _base_holding(avg_entry: float = 1000.0, qty: int = 20, prev_close: float = 
         "quantity": qty,
         "initial_cycle_qty": qty,
         "prev_close": prev_close,
-        "morning_open": prev_close,
-        "swing_high": prev_close,
+        "morning_open": avg_entry,
+        "swing_high": avg_entry,
         "ltp": avg_entry,
         "peak_price": None,
         "sold_price": None,
@@ -44,10 +56,11 @@ def test_plus5_measured_from_bought_price_not_day_change():
     assert act.updates["peak_price"] == 1051.0
 
 
-def test_minus5_measured_from_bought_price_not_day_change():
+def test_minus4_measured_from_bought_price_not_day_change():
     # Disable morning open sell-off here to isolate bought-price Rule A dip-add test.
     rules = dict(DEFAULT_RULES)
     rules["enable_morning_open_dip_sell"] = False
+    rules["base_order_capital"] = 25000.0  # explicit: default base is Rs 0
     # prev_close is 955 (day change at 949 is -0.63%), bought price is 1000 (-5.1% <= -4% arm!)
     sym = _base_holding(avg_entry=1000.0, qty=20, prev_close=955.0)
     act_arm = evaluate_symbol(sym, 949.0, rules, IND, 200000.0, 1, current_hhmm="09:30")
@@ -65,7 +78,8 @@ def test_minus5_measured_from_bought_price_not_day_change():
     assert act_buy.is_dip_add is True
     assert act_buy.quantity > 0
     assert act_buy.updates["dip_buy_done"] is True
-    assert act_buy.updates["avg_entry_price"] < 1000.0
+    assert act_buy.updates["avg_entry_price"] == 1000.0  # rule anchor unchanged
+    assert act_buy.updates["cost_basis_price"] < 1000.0  # blended cost tracked separately
 
     # Second tick at -5.5% dip MUST NOT buy again (dip_buy_done guard!)
     sym.update(act_buy.updates)
@@ -131,7 +145,7 @@ def test_rule3_rebuy_requires_rebound_AND_strictly_lower_than_sold():
     assert act_rebuy.is_rebuy is True
     assert act_rebuy.state_after == "HOLDING"
     # Should buy floor(21470 / limit_price) -> 20 shares (or more if cheaper!)
-    assert act_rebuy.quantity >= 20
+    assert act_rebuy.quantity == 20
     assert act_rebuy.updates["avg_entry_price"] == 1036.32
 
 
@@ -159,6 +173,9 @@ def test_idle_cash_uses_anchor_buy_price():
         "ltp": 760.0,
         "dip_trough_price": None,
         "rebuy_mode": None,
+        "morning_open_date": _today(),
+        "anchor_date": _today(),
+        "anchor_source": "MANUAL",
         "rule_overrides": {},
     }
     # Step 1: Crosses -4% (768) -> hits 760 (-5% below anchor 800) -> ARMS DIP_TRAILING (does NOT buy yet!)
@@ -170,11 +187,17 @@ def test_idle_cash_uses_anchor_buy_price():
 
     # Step 2: Rebounds +2.5% (779.0) at 10:15 AM (AFTER 10:00 cutoff!) -> MUST BLOCK!
     act_late = evaluate_symbol(sym, 779.0, DEFAULT_RULES, IND, 200000.0, 0, current_hhmm="10:15")
-    assert act_late.action == "HOLD"
-    assert "09:00–10:00" in act_late.reason
+    assert act_late.action in ("HOLD", "STATE_UPDATE")  # disarms for the day
+    assert act_late.state_after == "IDLE_CASH"
+    assert "window" in act_late.reason
+    sym.update(act_late.updates)
+    # Re-arm inside window for step 3
+    act_rearm = evaluate_symbol(sym, 760.0, DEFAULT_RULES, IND, 200000.0, 0, current_hhmm="09:30")
+    sym.update(act_rearm.updates)
 
     # Step 3: Rebounds +2.5% (779.0) at 09:45 AM (inside 09:00-10:00) -> MUST BUY!
-    act_buy = evaluate_symbol(sym, 779.0, DEFAULT_RULES, IND, 200000.0, 0, current_hhmm="09:45")
+    rules_cap = dict(DEFAULT_RULES, base_order_capital=25000.0)
+    act_buy = evaluate_symbol(sym, 779.0, rules_cap, IND, 200000.0, 0, current_hhmm="09:45")
     assert act_buy.action == "BUY"
     assert act_buy.state_after == "HOLDING"
     assert act_buy.updates["avg_entry_price"] == 779.0
@@ -203,7 +226,7 @@ def test_rule_b_morning_open_selloff_and_dual_or_rebuy():
     act_disc = evaluate_symbol(sym_disc, 484.0, DEFAULT_RULES, IND, 200000.0, 0, current_hhmm="09:40")
     assert act_disc.action == "BUY"
     assert act_disc.is_morning_rebuy is True
-    assert act_disc.quantity >= 20  # Bought cheaper -> max whole shares >= 20!
+    assert act_disc.quantity == 20
 
     # OR Gate 1: trough drops to 486.0 (only Rs 3 below 489, NOT Rs 5),
     # then resurges +2.1% to 496.21 (>= 489 sold!) -> MUST NOT buy because >= sold_price!
@@ -305,6 +328,8 @@ def test_manual_approval_gate_queues_without_executing(tmp_path):
         "morning_open": 100.0,
         "swing_high": 110.0,
         "peak_price": 110.0,
+        "arm_date": today,
+        "morning_open_date": today,
         "ltp": 107.0,  # -2.73% below peak 110 -> triggers SELL!
     })
     eng.paper.queue_scenario("TESTCO", "emergency_sl", 107.0, 110.0)
@@ -361,8 +386,9 @@ def test_charge_safe_max_rs5_or_0_4_pct_discount():
 
     # Rs 500 stock: 0.4% = Rs 2.00 < Rs 5.00 -> stays Rs 5.00
     assert charge_safe_rebuy_discount(500.0, 20, 5.0, True, 0.4) == 5.0
-    # Rs 1,250 stock: 0.4% = Rs 5.00 -> exact Rs 5.00
-    assert charge_safe_rebuy_discount(1250.0, 20, 5.0, True, 0.4) == 5.0
+    # Rs 1,250 stock: 0.4% = Rs 5.00 floor, but actual round-trip charges for
+    # 20 shares widen it to Rs 6.11 (charge-safe means net proceeds cover re-buy)
+    assert charge_safe_rebuy_discount(1250.0, 20, 5.0, True, 0.4) == 6.11
     # Rs 4,000 stock (TCS): 0.4% = Rs 16.00 > Rs 5.00 -> enforces Rs 16.00!
     assert charge_safe_rebuy_discount(4000.0, 10, 5.0, True, 0.4) == 16.0
 
@@ -408,7 +434,7 @@ def test_real_candle_backtest_and_integrations_safe(tmp_path):
     # Sync holdings refuses safely when Groww isn't connected
     db = Database(str(tmp_path / "sync.db"))
     eng = TradingEngine(db)
-    ok, msg, cnt = eng.sync_groww_holdings()
+    ok, msg, cnt, _diff = eng.sync_groww_holdings()
     assert ok is False
     assert cnt == 0
     assert "not connected" in msg.lower()
